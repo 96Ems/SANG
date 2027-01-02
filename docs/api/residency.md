@@ -22,13 +22,17 @@ so the same state always gives the same plan (same input, same bits).
   (`residency_set_preload`, the next zone) is best-effort with the leftover
   budget.
 - `residency_plan(r)` computes and applies one plan and returns
-  `ResidencyPlan { refused, load, keep, cancel, free }`. After a non-refused
-  plan, `ram_used <= ram_budget` and `vram_used <= vram_budget` hold.
-- Pinned items (`residency_pin`) are never cancelled nor evicted. When the
-  strict minimum (pinned + current zone + warm in-flight or resident items)
-  exceeds a budget, the plan refuses with a typed reason
-  (`ResidencyRefusal.RamBudget` or `ResidencyRefusal.VramBudget`) instead of
-  freeing what is in use.
+  `ResidencyPlan { refused, wait_ticks, load, keep, cancel, free }`. After a
+  non-refused plan, `ram_used <= ram_budget` and `vram_used <= vram_budget`
+  hold.
+- Pinned items (`residency_pin`) are never cancelled nor evicted. Refusals
+  are typed: when the hard minimum (pinned + current zone, in every state)
+  alone exceeds a budget the plan refuses definitively
+  (`ResidencyRefusal.RamBudget` / `ResidencyRefusal.VramBudget`); when only
+  warm items of the other zones push the sum over, the refusal is temporary
+  (`ResidencyRefusal.WarmRam` / `ResidencyRefusal.WarmVram`) and `wait_ticks`
+  gives the ticks after which the plan is guaranteed to proceed if the
+  inputs do not change.
 - Eviction follows GreedyDual-Size (Cao and Irani, "Cost-Aware WWW Proxy
   Caching Algorithms", USITS 1997): value `h = cost / size * 1024 + L` in
   fixed point, `L` a clock that increases at each eviction; the lowest `h`
@@ -37,9 +41,13 @@ so the same state always gives the same plan (same input, same bits).
 - Hysteresis: a zone that stops being current or preload stays warm for
   `hysteresis_ticks` ticks; warm items are evicted last, their in-flight
   loads are not cancelled, and while warm they count in the strict minimum,
-  so a player standing on a zone edge does not oscillate load/free: when
-  keeping them would exceed a budget the plan refuses with a typed reason.
-  The budget always wins over warmth.
+  so a player standing on a zone edge does not oscillate load/free. Once the
+  player has stayed in the current zone for `hysteresis_ticks` ticks
+  (`zone_since`), warm items of the other zones stop counting in the strict
+  minimum and become evictable, so the current zone always finishes loading
+  at the latest `hysteresis_ticks` ticks after entering it, even when
+  preload changes keep re-warming another zone. The budget always wins over
+  warmth.
 - `residency_mark_loaded` and `residency_mark_failed` report the outcome of
   an in-flight load; `residency_resize` replaces declared sizes with measured
   payload bytes and adjusts the counters (checked sums: an overflowing
@@ -67,5 +75,5 @@ The registry (`sang/core/resources/resources.blood`) applies the plans:
 
 - `resource_request_zone(reg, core, path, zone, ram, vram, cost)` declares a managed entry in `RES_PENDING` (new state constant in `sang.render`) and the item in the core; `resource_poll_resident(reg, core, req, res, budget)` runs one plan per call and applies it, and `resource_release(reg, id)` frees an entry (managed entries return to `RES_PENDING` for revival).
 - `residency_forget(r, id)` drops any reservation of an item; the registry sync uses it for released and pending entries.
-- Registry fields: `last_refusal` (0 none, 1 RAM, 2 VRAM) and `next_generation` on `ResourceRegistry`; `zone`, `payload_bytes`, `bytes_synced` and `generation` on `ResourceEntry`.
+- Registry fields: `last_refusal` (0 none, 1 RAM, 2 VRAM, 3 temporary warm RAM wait, 4 temporary warm VRAM wait), `last_refusal_wait` (ticks after which a temporary refusal is guaranteed to clear if the inputs do not change) and `next_generation` on `ResourceRegistry`; `zone`, `payload_bytes`, `bytes_synced` and `generation` on `ResourceEntry`.
 - Generations: each request emission stamps the next `generation` (counter `next_generation` on `ResourceRegistry`, wrapping without a trap) on the `ResourceEntry` and on the `ResourceRequest`; the worker echoes it in the `ResourceResult`. `resource_accept` drops a result whose `generation` is not the current one of the entry, so a late result of a superseded emission (an id cancelled then requested again) never serves stale content. `resource_test_inject` stamps hand-built results (generation 0) with the current generation of the entry; any other generation is verified like a real worker result.

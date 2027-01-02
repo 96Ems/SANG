@@ -20,13 +20,20 @@ namespace sang.core.resources
 // - Hysteresis: a zone that stops being current or preload stays warm for
 //   hysteresis_ticks ticks; warm items are evicted last, their in-flight
 //   loads are not cancelled, and while warm they count in the strict minimum,
-//   so a player standing on a zone edge does not oscillate load/free: when
-//   keeping them would exceed a budget the plan refuses with a typed reason.
-//   The budget always wins over warmth.
-// - Pinned items (still in use) are never cancelled nor evicted. When the
-//   strict minimum (pinned + current zone + warm in-flight or resident items)
-//   exceeds a budget, the plan refuses with a typed reason instead of freeing
-//   what is in use.
+//   so a player standing on a zone edge does not oscillate load/free. The
+//   budget always wins over warmth.
+// - Settled player: once the player has stayed in the current zone for
+//   hysteresis_ticks ticks (rl_settled, driven by zone_since), warm items of
+//   the other zones stop counting in the strict minimum and become evictable,
+//   so the current zone always finishes loading at the latest
+//   hysteresis_ticks ticks after entering it, even when preload changes keep
+//   re-warming another zone.
+// - Refusals: pinned items (still in use) are never cancelled nor evicted.
+//   When the hard minimum (pinned + current zone) alone exceeds a budget the
+//   plan refuses definitively (RamBudget/VramBudget). When only warm items
+//   push the sum over, the refusal is temporary (WarmRam/WarmVram) and
+//   plan.wait_ticks gives the ticks after which the plan is guaranteed to
+//   proceed if the inputs do not change.
 // - A failed load is retried a bounded number of times (RESIDENCY_MAX_ATTEMPTS)
 //   with a growing wait in ticks (never the clock); after that the item is
 //   failed definitively and the plan never requests it again until
@@ -37,12 +44,19 @@ namespace sang.core.resources
 //   resident + in-flight bytes count against them.
 // ============================================================================
 
-/// Refusal of a plan: the strict minimum does not fit the budget.
+/// Refusal of a plan. RamBudget/VramBudget are definitive: the hard minimum
+/// (pinned items + current zone) alone exceeds the budget. WarmRam/WarmVram
+/// are temporary: warm items of the other zones push the sum over, and the
+/// plan is guaranteed to proceed after plan.wait_ticks ticks if the inputs
+/// do not change (the player settles in the current zone or the warm items
+/// expire).
 @derive(Copy, Eq)
 pub enum ResidencyRefusal {
     Ok,
     RamBudget,
     VramBudget,
+    WarmRam,
+    WarmVram,
 }
 
 /// State of one managed item.
@@ -100,6 +114,8 @@ pub struct Residency {
     pub current_zone: u64
     /// 0 means no preload zone.
     pub preload_zone: u64
+    /// Tick at which the current zone was last entered; drives rl_settled.
+    pub zone_since: u64
     /// Resident + in-flight bytes, counted against the budgets.
     pub ram_used: u64
     pub vram_used: u64
@@ -110,6 +126,9 @@ pub struct Residency {
 /// The decisions of one plan, already applied to the core.
 pub struct ResidencyPlan {
     pub refused: ResidencyRefusal
+    /// Ticks after which a temporary refusal (WarmRam/WarmVram) is guaranteed
+    /// to clear if the inputs do not change; 0 for any other plan.
+    pub wait_ticks: u64
     /// Items to request now (Absent -> Loading, sizes reserved).
     pub load: Vec<u64>
     /// Resident items kept.
@@ -129,6 +148,7 @@ pub fn residency_new(ram_budget: u64, vram_budget: u64, hysteresis_ticks: u64) -
         clock_l: 0u64,
         current_zone: 0u64,
         preload_zone: 0u64,
+        zone_since: 0u64,
         ram_used: 0u64,
         vram_used: 0u64,
         items: Vec.with_capacity<ResidencyItem>(16u64),
@@ -218,10 +238,13 @@ priv fn rl_warm_zone(mut r: Residency, zone: u64) {
 }
 
 /// Enters zone as the current zone; the zone left behind stays warm.
+/// Records the entry tick: the player is settled after hysteresis_ticks
+/// ticks in the same zone (rl_settled).
 pub fn residency_set_zone(mut r: Residency, zone: u64) {
     if zone == r.current_zone { return }
     rl_warm_zone(mut r, r.current_zone)
     r.current_zone = zone
+    r.zone_since = r.tick
 }
 
 /// Sets the zone to preload (the next zone); the zone left behind stays warm.
@@ -360,9 +383,32 @@ priv fn rl_wanted(r: Residency, i: u64) -> bool {
         || r.tick < r.items[i].warm_until
 }
 
-/// 1 when the item is protected from eviction (warm or preload zone), else 0.
+/// True when the player has stayed in the current zone for at least
+/// hysteresis_ticks ticks: warm items of the other zones then stop counting
+/// in the strict minimum and become evictable, so the current zone always
+/// finishes loading at the latest hysteresis_ticks ticks after entering it,
+/// even when preload changes keep re-warming another zone. With hysteresis 0
+/// the player is always settled, which keeps the pre-hysteresis behavior.
+priv fn rl_settled(r: Residency) -> bool {
+    r.current_zone != 0u64 && r.tick >= rl_add(r.zone_since, r.hysteresis_ticks)
+}
+
+/// Ticks after which a temporary (warm) refusal is guaranteed to clear if the
+/// inputs do not change: with a current zone the player settles at
+/// zone_since + hysteresis_ticks and all warmth is released then; without
+/// one, the last counted warm item expires after warm_latest ticks.
+priv fn rl_wait(r: Residency, warm_latest: u64) -> u64 {
+    if r.current_zone != 0u64 {
+        let at = rl_add(r.zone_since, r.hysteresis_ticks)
+        if r.tick < at { return at - r.tick }
+    }
+    warm_latest
+}
+
+/// 1 when the item is protected from eviction (warm while the player has not
+/// settled, or preload zone), else 0.
 priv fn rl_protected(r: Residency, i: u64) -> u64 {
-    if r.tick < r.items[i].warm_until || (r.preload_zone != 0u64 && r.items[i].zone == r.preload_zone) {
+    if (r.tick < r.items[i].warm_until && !rl_settled(r)) || (r.preload_zone != 0u64 && r.items[i].zone == r.preload_zone) {
         1u64
     } else {
         0u64
@@ -417,49 +463,105 @@ pub fn residency_plan(mut r: Residency) -> ResidencyPlan {
     r.tick = rl_add(r.tick, 1u64)
     let plan = ResidencyPlan {
         refused: ResidencyRefusal.Ok,
+        wait_ticks: 0u64,
         load: [],
         keep: [],
         cancel: [],
         free: [],
     }
 
-    // 1. Strict minimum: pinned items, current zone items (in every state)
-    //    and warm in-flight or resident items. A warm item is not evicted
-    //    while warm: when the strict minimum exceeds a budget the plan
-    //    refuses with a typed reason instead of churning load/free at a
-    //    zone edge (the budget always wins over warmth).
-    //    Sums are checked: an overflowing counter is a typed refusal, never
-    //    a trap (two items of 2^63 bytes must not stop the program).
-    let strict_ram = 0u64
-    let strict_vram = 0u64
+    // 1. Strict minimum. The hard part (pinned items and current zone items,
+    //    in every state) is definitive: when it alone exceeds a budget the
+    //    plan refuses with RamBudget/VramBudget. Warm in-flight or resident
+    //    items of the other zones count only while the player has not
+    //    settled (rl_settled): when they push the sum over a budget the
+    //    refusal is temporary (WarmRam/WarmVram) and plan.wait_ticks gives
+    //    the ticks after which the plan is guaranteed to proceed if the
+    //    inputs do not change. Once settled, warm items stop counting and
+    //    become evictable (rl_protected), so the current zone loads in the
+    //    same plan instead of blocking on a warm item: the budget always
+    //    wins over warmth, and a player who stays never waits more than
+    //    hysteresis_ticks ticks. Sums are checked: an overflowing counter is
+    //    a definitive typed refusal, never a trap (two items of 2^63 bytes
+    //    must not stop the program).
+    let settled = rl_settled(r)
+    let hard_ram = 0u64
+    let hard_vram = 0u64
+    let warm_ram = 0u64
+    let warm_vram = 0u64
+    let warm_latest = 0u64
     let i = 0u64
     while i < r.items.len() {
-        if r.items[i].pinned || (r.current_zone != 0u64 && r.items[i].zone == r.current_zone)
-            || (r.tick < r.items[i].warm_until && r.items[i].state != ResItemState.Absent) {
-            match rl_sum(strict_ram, r.items[i].ram) {
-                .Some(v) => { strict_ram = v },
+        if r.items[i].pinned || (r.current_zone != 0u64 && r.items[i].zone == r.current_zone) {
+            match rl_sum(hard_ram, r.items[i].ram) {
+                .Some(v) => { hard_ram = v },
                 .None => {
                     plan.refused = ResidencyRefusal.RamBudget
                     return plan
                 },
             }
-            match rl_sum(strict_vram, r.items[i].vram) {
-                .Some(v) => { strict_vram = v },
+            match rl_sum(hard_vram, r.items[i].vram) {
+                .Some(v) => { hard_vram = v },
                 .None => {
                     plan.refused = ResidencyRefusal.VramBudget
                     return plan
                 },
             }
+        } else if !settled && r.tick < r.items[i].warm_until && r.items[i].state != ResItemState.Absent {
+            match rl_sum(warm_ram, r.items[i].ram) {
+                .Some(v) => { warm_ram = v },
+                .None => {
+                    plan.refused = ResidencyRefusal.RamBudget
+                    return plan
+                },
+            }
+            match rl_sum(warm_vram, r.items[i].vram) {
+                .Some(v) => { warm_vram = v },
+                .None => {
+                    plan.refused = ResidencyRefusal.VramBudget
+                    return plan
+                },
+            }
+            let left = r.items[i].warm_until - r.tick
+            if left > warm_latest { warm_latest = left }
         }
         i += 1u64
     }
-    if strict_ram > r.ram_budget {
+    if hard_ram > r.ram_budget {
         plan.refused = ResidencyRefusal.RamBudget
         return plan
     }
-    if strict_vram > r.vram_budget {
+    if hard_vram > r.vram_budget {
         plan.refused = ResidencyRefusal.VramBudget
         return plan
+    }
+    if !settled {
+        match rl_sum(hard_ram, warm_ram) {
+            .Some(v) => {
+                if v > r.ram_budget {
+                    plan.refused = ResidencyRefusal.WarmRam
+                    plan.wait_ticks = rl_wait(r, warm_latest)
+                    return plan
+                }
+            },
+            .None => {
+                plan.refused = ResidencyRefusal.RamBudget
+                return plan
+            },
+        }
+        match rl_sum(hard_vram, warm_vram) {
+            .Some(v) => {
+                if v > r.vram_budget {
+                    plan.refused = ResidencyRefusal.WarmVram
+                    plan.wait_ticks = rl_wait(r, warm_latest)
+                    return plan
+                }
+            },
+            .None => {
+                plan.refused = ResidencyRefusal.VramBudget
+                return plan
+            },
+        }
     }
 
     // Projected counters after the mandatory loads of step 3, checked here

@@ -80,8 +80,12 @@ pub struct ResourceRegistry {
     pub arrays: [u32; 8]
     pub bytes_read: u64
     pub bytes_sent: u64
-    /// Last residency refusal (0 none, 1 RAM budget, 2 VRAM budget).
+    /// Last residency refusal (0 none, 1 RAM budget, 2 VRAM budget,
+    /// 3 temporary warm RAM wait, 4 temporary warm VRAM wait).
     pub last_refusal: u64
+    /// Ticks after which a temporary refusal (3 or 4) is guaranteed to clear
+    /// if the inputs do not change; 0 for any other refusal.
+    pub last_refusal_wait: u64
 }
 
 pub fn resource_registry_new() -> ResourceRegistry {
@@ -100,6 +104,7 @@ pub fn resource_registry_new() -> ResourceRegistry {
         bytes_read: 0u64,
         bytes_sent: 0u64,
         last_refusal: 0u64,
+        last_refusal_wait: 0u64,
     }
 }
 
@@ -687,7 +692,7 @@ priv fn res_sync_core(mut reg: ResourceRegistry, mut core: Residency) {
 /// core, runs one plan and applies it (requests for load ids, release for
 /// cancel and free ids), then sends payload bytes within budget_bytes like
 /// resource_poll. On a typed refusal nothing is requested or freed and an
-/// in-progress send finishes; reg.last_refusal carries the reason. A managed
+/// in-progress send finishes; reg.last_refusal carries the reason (1 RAM, 2 VRAM, 3 warm RAM wait, 4 warm VRAM wait) and reg.last_refusal_wait the ticks after which a temporary refusal (3 or 4) is guaranteed to clear. A managed
 /// entry whose load fails is retried a bounded number of times
 /// (RESIDENCY_MAX_ATTEMPTS) with a growing wait in ticks driven by the core;
 /// then the failure is definitive (resource_failed_final) with the reason
@@ -698,6 +703,7 @@ pub fn resource_poll_resident(mut reg: ResourceRegistry, mut core: Residency, re
     res_drain(mut reg, res)
     res_sync_core(mut reg, mut core)
     let plan = residency_plan(mut core)
+    let wait_ticks = plan.wait_ticks
     let sent = 0u64
     if plan.refused == ResidencyRefusal.Ok {
         reg.last_refusal = 0u64
@@ -748,15 +754,19 @@ pub fn resource_poll_resident(mut reg: ResourceRegistry, mut core: Residency, re
         }
         sent = res_send_head(mut reg, budget_bytes)
     } else {
-        if plan.refused == ResidencyRefusal.RamBudget {
-            reg.last_refusal = 1u64
-        } else {
-            reg.last_refusal = 2u64
+        let refused = plan.refused
+        match refused {
+            .Ok => {},
+            .RamBudget => { reg.last_refusal = 1u64 },
+            .VramBudget => { reg.last_refusal = 2u64 },
+            .WarmRam => { reg.last_refusal = 3u64 },
+            .WarmVram => { reg.last_refusal = 4u64 },
         }
         if reg.cur != sang.render.RES_NO_CUR {
             sent = res_send_head(mut reg, budget_bytes)
         }
     }
+    reg.last_refusal_wait = wait_ticks
     res_sync_core(mut reg, mut core)
     sent
 }

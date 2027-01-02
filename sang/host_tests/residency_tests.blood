@@ -944,3 +944,89 @@ test "residency wiring: hot reload drops a result with a wrong generation" {
         assert code == 0u64
     }
 }
+
+test "residency wiring: a warm wait reaches the registry as temporary and clears within the hysteresis" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        let core = sang.core.resources.residency_new(100000000u64, 100000000u64, 5u64)
+        let id1 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, 1000u64, 1000u64, 1000u64)
+        let id2 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/giant.glb", 2u64, 1000u64, 1000u64, 1000u64)
+        // Measure both payloads under a large budget.
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let g1 = 0u64
+        while g1 < 100000u64 {
+            let _ = pump(mut reg, mut core, req, res, 65536u64)
+            if sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE { break }
+            g1 += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE
+        let p1 = core.ram_used
+        sang.core.resources.residency_set_zone(mut core, 2u64)
+        let g2 = 0u64
+        while g2 < 100000u64 {
+            let _ = pump(mut reg, mut core, req, res, 65536u64)
+            if sang.core.resources.resource_state(reg, id2) == sang.render.RES_ACTIVE { break }
+            g2 += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id2) == sang.render.RES_ACTIVE
+        let p2 = core.ram_used - p1
+        assert p1 > 0u64
+        assert p2 > 0u64
+        // Leave zone 2 and free its entry, then shrink the budget to one
+        // zone: either zone fits alone, both together do not.
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        assert sang.core.resources.resource_release(mut reg, id2)
+        let _ = pump(mut reg, mut core, req, res, 65536u64)
+        core.ram_budget = p1 + p2 - 1u64
+        core.vram_budget = p1 + p2 - 1u64
+        // Enter zone 2 and stay: the warm resident zone-1 item blocks the
+        // plan temporarily, with an exact shrinking wait.
+        sang.core.resources.residency_set_zone(mut core, 2u64)
+        let _ = pump(mut reg, mut core, req, res, 65536u64)
+        assert reg.last_refusal == 3u64
+        assert reg.last_refusal_wait == 4u64
+        assert sang.core.resources.resource_state(reg, id2) == sang.render.RES_PENDING
+        let _ = pump(mut reg, mut core, req, res, 65536u64)
+        assert reg.last_refusal == 3u64
+        assert reg.last_refusal_wait == 3u64
+        let _ = pump(mut reg, mut core, req, res, 65536u64)
+        assert reg.last_refusal == 3u64
+        assert reg.last_refusal_wait == 2u64
+        let _ = pump(mut reg, mut core, req, res, 65536u64)
+        assert reg.last_refusal == 3u64
+        assert reg.last_refusal_wait == 1u64
+        // Fifth plan after entering: settled, the plan loads zone 2 and
+        // frees the warm zone-1 item in the same plan.
+        let _ = pump(mut reg, mut core, req, res, 65536u64)
+        assert reg.last_refusal == 0u64
+        assert reg.last_refusal_wait == 0u64
+        let g3 = 0u64
+        while g3 < 100000u64 {
+            let _ = pump(mut reg, mut core, req, res, 65536u64)
+            if sang.core.resources.resource_state(reg, id2) == sang.render.RES_ACTIVE { break }
+            g3 += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id2) == sang.render.RES_ACTIVE
+        assert sang.core.resources.resource_state(reg, id1) == sang.render.RES_PENDING
+        assert core.ram_used == p2
+        assert sang.render.gpu_model_count() == 1u64
+        // Cleanup: every counter back to baseline.
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id1)
+        assert sang.core.resources.resource_release(mut reg, id2)
+        let _ = pump(mut reg, mut core, req, res, 65536u64)
+        assert core.ram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}

@@ -601,3 +601,94 @@ test "residency: a frozen core reaches rest within a bounded number of ticks" (s
     assert late == 0u64
     assert r.ram_used == ram_at_bound
 }
+
+test "residency: a player who stays in the current zone loads within the hysteresis" {
+    // One-zone budget (150) for 100-byte items. Zone 2 was visited before:
+    // its item is resident. The player moves to zone 1 and stays; the preload
+    // flickers between zones 2 and 3 every tick, which keeps re-warming the
+    // resident zone-2 item. The current zone must still load at the latest
+    // hysteresis ticks after entering: never a definitive block on a warm item.
+    let r = residency_new(150u64, 150u64, 5u64)
+    assert residency_declare(mut r, 1u64, 1u64, 100u64, 100u64, 100u64)
+    assert residency_declare(mut r, 2u64, 2u64, 100u64, 100u64, 100u64)
+    assert residency_declare(mut r, 3u64, 3u64, 100u64, 100u64, 100u64)
+    residency_set_zone(mut r, 2u64)
+    let p0 = residency_plan(mut r)
+    assert p0.load.len() == 1u64
+    assert p0.load[0u64] == 2u64
+    assert residency_mark_loaded(mut r, 2u64)
+    // Enter zone 1 at tick 1 and stay there.
+    residency_set_zone(mut r, 1u64)
+    let k = 0u64
+    let loaded_at = 0u64
+    while k < 10u64 {
+        if k % 2u64 == 0u64 { residency_set_preload(mut r, 2u64) } else { residency_set_preload(mut r, 3u64) }
+        let p = residency_plan(mut r)
+        if p.load.len() > 0u64 {
+            assert loaded_at == 0u64
+            loaded_at = k + 1u64
+            assert p.load[0u64] == 1u64
+        }
+        for id in p.load { assert residency_mark_loaded(mut r, id) }
+        k += 1u64
+    }
+    // With h = 5 the load happens in the 5th plan after entering (tick 6).
+    assert loaded_at == 5u64
+}
+
+test "residency: a warm refusal is temporary with an exact wait, a hard refusal is definitive" {
+    // Definitive: the current zone alone exceeds the RAM budget.
+    let r = residency_new(100u64, 100u64, 5u64)
+    assert residency_declare(mut r, 1u64, 1u64, 120u64, 10u64, 120u64)
+    residency_set_zone(mut r, 1u64)
+    let p = residency_plan(mut r)
+    assert p.refused == ResidencyRefusal.RamBudget
+    assert p.wait_ticks == 0u64
+
+    // Temporary: the current zone fits alone, but the warm resident item of
+    // the zone left behind pushes the sum over. The player stays: the wait
+    // shrinks by one each tick and the load happens exactly when it reaches 0,
+    // freeing the warm item in the same plan.
+    let r2 = residency_new(100u64, 100u64, 5u64)
+    assert residency_declare(mut r2, 1u64, 1u64, 100u64, 100u64, 100u64)
+    assert residency_declare(mut r2, 2u64, 2u64, 100u64, 100u64, 100u64)
+    residency_set_zone(mut r2, 1u64)
+    let q0 = residency_plan(mut r2)
+    assert q0.load.len() == 1u64
+    assert residency_mark_loaded(mut r2, 1u64)
+    residency_set_zone(mut r2, 2u64)
+    let q1 = residency_plan(mut r2)
+    assert q1.refused == ResidencyRefusal.WarmRam
+    assert q1.wait_ticks == 4u64
+    assert q1.load.len() == 0u64
+    assert q1.free.len() == 0u64
+    let q2 = residency_plan(mut r2)
+    assert q2.refused == ResidencyRefusal.WarmRam
+    assert q2.wait_ticks == 3u64
+    let q3 = residency_plan(mut r2)
+    assert q3.refused == ResidencyRefusal.WarmRam
+    assert q3.wait_ticks == 2u64
+    let q4 = residency_plan(mut r2)
+    assert q4.refused == ResidencyRefusal.WarmRam
+    assert q4.wait_ticks == 1u64
+    let q5 = residency_plan(mut r2)
+    assert q5.refused == ResidencyRefusal.Ok
+    assert q5.wait_ticks == 0u64
+    assert q5.load.len() == 1u64
+    assert q5.load[0u64] == 2u64
+    assert q5.free.len() == 1u64
+    assert q5.free[0u64] == 1u64
+
+    // VRAM variant: RAM fits, VRAM does not.
+    let r3 = residency_new(1000u64, 100u64, 5u64)
+    assert residency_declare(mut r3, 1u64, 1u64, 10u64, 100u64, 10u64)
+    assert residency_declare(mut r3, 2u64, 2u64, 10u64, 100u64, 10u64)
+    residency_set_zone(mut r3, 1u64)
+    let s0 = residency_plan(mut r3)
+    assert s0.load.len() == 1u64
+    assert residency_mark_loaded(mut r3, 1u64)
+    residency_set_zone(mut r3, 2u64)
+    let s1 = residency_plan(mut r3)
+    assert s1.refused == ResidencyRefusal.WarmVram
+    assert s1.wait_ticks == 4u64
+}

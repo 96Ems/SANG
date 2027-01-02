@@ -202,8 +202,9 @@ the root `sang` package is gone.
   `resources.blood`/`reload.blood`, plus the pure residency core `residency.blood`
   (roadmap point 14): `residency_new`, `residency_declare`, `residency_set_zone`,
   `residency_set_preload`, `residency_plan` — zone priorities, RAM/VRAM budgets,
-  preload of the next zone, pinned items, typed refusal, hysteresis and
-  GreedyDual-Size eviction, with 9 pure tests in `residency_tests.blood`, wired into the registry via `resource_request_zone`, `resource_poll_resident` and `resource_release` (8 host tests in `sang/host_tests/residency_tests.blood`: gating, eviction and revival, typed refusal, stale GPU ids, measured peak, failure injection, 100 round-trips, cancel during load).
+  preload of the next zone, pinned items, definitive and temporary typed
+  refusals (WarmRam/WarmVram with wait_ticks), hysteresis with a settled-player
+  rule and GreedyDual-Size eviction, with 15 pure tests in `residency_tests.blood`, wired into the registry via `resource_request_zone`, `resource_poll_resident` and `resource_release` (13 host tests in `sang/host_tests/residency_tests.blood`: gating, eviction and revival, typed refusal, warm wait, stale GPU ids, measured peak, failure injection, 100 round-trips, cancel during load).
   Content fingerprints are shared in `sang/core/resources/fingerprint.blood` (`fingerprint_file_digest`/`_u64`/`_hex`, used by hot reload and the CLI); the `sang` CLI generates and verifies the model manifest and the incremental import cache (`sang assets manifest [--check]`, `sang assets import`, tests in `cli/assets_tests.blood` and `sang/core/resources/fingerprint_tests.blood`).
   Its 15 host tests (providing `GpuHostLive`)
   live in the program package `sang.host_tests` (`sang/host_tests/`).
