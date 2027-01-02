@@ -1,0 +1,148 @@
+namespace sang.anim.ik
+
+// Tests of the weighted limb solve (limb_solve_weighted in body_contact.blood).
+// Reuses the synthetic rig helpers of body_contact_tests.blood (same package,
+// same namespace): bt_rig_data(la, lb, hip_y), bt_limb(), bt_pose_bits_eq,
+// bt_near, bt_quat_finite. Fixture: hip at (0, hip_y, 0), upper bone la down,
+// lower bone lb down, all bind rotations identity and scales one.
+
+fn lb_target(hip: math.Vec3) -> math.Vec3 {
+    // Reachable target: 0.2 below the hip, 0.3 in front (dist ~0.36, inside
+    // the reach window [0.06, 0.8655] of the 0.45/0.42 fixture).
+    math.Vec3.new(hip.x, hip.y - 0.2f32, hip.z + 0.3f32)
+}
+
+fn lb_mat_angle(a: math.Mat4, b: math.Mat4) -> f32 {
+    // Angle of the rotation taking b to a, from the trace of a * b^-1 (both
+    // matrices are pure rotations with unit scale in this fixture).
+    let inv = match math.Mat4.try_inverse(b) {
+        .Some(m) => m,
+        .None => return 0.0f32,
+    }
+    let rel = a.mul(inv)
+    let trace = rel.x_axis.x + rel.y_axis.y + rel.z_axis.z
+    std.f32.acos(std.f32.clamp((trace - 1.0f32) * 0.5f32, -1.0f32, 1.0f32))
+}
+
+test "limb blend: weight 0 leaves the pose strictly untouched, weight 1 matches limb_solve bit for bit" {
+    let (scene, bind) = bt_rig_data(0.45f32, 0.42f32, 0.92f32)
+    let rig = body_rig(scene, bind)?
+    let hip = bind.node_world[0u64].w_axis.truncate()
+    let target = lb_target(hip)
+    let pole = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    // Weight 0: read-only solve, pose strictly unchanged.
+    let scratch0 = body_scratch(rig)
+    let pose0 = bind.clone()
+    let sol0 = limb_solve_weighted(rig, mut scratch0, mut pose0, bt_limb(), target, pole, Option.None, 0.0f32)?
+    assert sol0.status == BodyStatus.Ok
+    assert bt_pose_bits_eq(pose0, bind)
+    // Weight 1: identical to limb_solve, bit for bit.
+    let scratch1 = body_scratch(rig)
+    let pose1 = bind.clone()
+    let sol1 = limb_solve_weighted(rig, mut scratch1, mut pose1, bt_limb(), target, pole, Option.None, 1.0f32)?
+    let scratch2 = body_scratch(rig)
+    let pose2 = bind.clone()
+    let sol2 = limb_solve(rig, mut scratch2, mut pose2, bt_limb(), target, pole, Option.None)?
+    assert bt_pose_bits_eq(pose1, pose2)
+    assert sol1.status == sol2.status
+    assert sol1.end.x.to_bits() == sol2.end.x.to_bits()
+    assert sol1.mid.y.to_bits() == sol2.mid.y.to_bits()
+}
+
+test "limb blend: weight 0.5 lands halfway between the current pose and the full solution" {
+    let (scene, bind) = bt_rig_data(0.45f32, 0.42f32, 0.92f32)
+    let rig = body_rig(scene, bind)?
+    let hip = bind.node_world[0u64].w_axis.truncate()
+    let target = lb_target(hip)
+    let pole = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let full = limb_ik(rig, bind, bt_limb(), target, pole)?
+    let bind_end = bind.node_world[2u64].w_axis.truncate()
+    let bind_mid = bind.node_world[1u64].w_axis.truncate()
+    let scratch = body_scratch(rig)
+    let pose = bind.clone()
+    let sol = limb_solve_weighted(rig, mut scratch, mut pose, bt_limb(), target, pole, Option.None, 0.5f32)?
+    assert sol.status == BodyStatus.Ok
+    // Positions halfway (lerp at 0.5).
+    let end_w = pose.node_world[2u64].w_axis.truncate()
+    let mid_w = pose.node_world[1u64].w_axis.truncate()
+    let want_end = bind_end.lerp(full.end, 0.5f32)
+    assert bt_near(end_w.x, want_end.x, 0.0001f32)
+    assert bt_near(end_w.y, want_end.y, 0.0001f32)
+    assert bt_near(end_w.z, want_end.z, 0.0001f32)
+    let want_mid = bind_mid.lerp(full.mid, 0.5f32)
+    assert bt_near(mid_w.x, want_mid.x, 0.0001f32)
+    assert bt_near(mid_w.y, want_mid.y, 0.0001f32)
+    assert bt_near(mid_w.z, want_mid.z, 0.0001f32)
+    // Mid rotation halfway: slerp at 0.5 gives half the angle from bind.
+    let s_full = body_scratch(rig)
+    let p_full = bind.clone()
+    let _fs = limb_solve(rig, mut s_full, mut p_full, bt_limb(), target, pole, Option.None)?
+    let ang_w = lb_mat_angle(pose.node_world[1u64], bind.node_world[1u64])
+    let ang_f = lb_mat_angle(p_full.node_world[1u64], bind.node_world[1u64])
+    assert ang_f > 0.01f32
+    assert bt_near(ang_w, 0.5f32 * ang_f, 0.01f32)
+}
+
+test "limb blend: non-finite and out-of-range weights are clamped explicitly" {
+    let (scene, bind) = bt_rig_data(0.45f32, 0.42f32, 0.92f32)
+    let rig = body_rig(scene, bind)?
+    let hip = bind.node_world[0u64].w_axis.truncate()
+    let target = lb_target(hip)
+    let pole = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let nan = std.f32.from_bits(0x7FC0_1234u32)
+    // NaN weight: treated as 0, pose untouched.
+    let s0 = body_scratch(rig)
+    let p0 = bind.clone()
+    let _s0 = limb_solve_weighted(rig, mut s0, mut p0, bt_limb(), target, pole, Option.None, nan)?
+    assert bt_pose_bits_eq(p0, bind)
+    // Negative weight: clamped to 0, pose untouched.
+    let s1 = body_scratch(rig)
+    let p1 = bind.clone()
+    let _s1 = limb_solve_weighted(rig, mut s1, mut p1, bt_limb(), target, pole, Option.None, -1.0f32)?
+    assert bt_pose_bits_eq(p1, bind)
+    // Weight above 1: clamped to 1, bit-exact limb_solve.
+    let s2 = body_scratch(rig)
+    let p2 = bind.clone()
+    let _s2 = limb_solve_weighted(rig, mut s2, mut p2, bt_limb(), target, pole, Option.None, 2.0f32)?
+    let s3 = body_scratch(rig)
+    let p3 = bind.clone()
+    let _s3 = limb_solve(rig, mut s3, mut p3, bt_limb(), target, pole, Option.None)?
+    assert bt_pose_bits_eq(p2, p3)
+}
+
+test "limb blend: a degenerate limb leaves the pose untouched at any weight" {
+    let (scene_z, bind_z) = bt_rig_data(0.0f32, 0.42f32, 0.5f32)
+    let rig_z = body_rig(scene_z, bind_z)?
+    let scratch = body_scratch(rig_z)
+    let pose = bind_z.clone()
+    let sol = limb_solve_weighted(rig_z, mut scratch, mut pose, bt_limb(), math.Vec3.new(0.1f32, 0.0f32, 0.0f32), math.Vec3.Y, Option.None, 0.5f32)?
+    assert sol.status == BodyStatus.Degenerate
+    assert bt_pose_bits_eq(pose, bind_z)
+}
+
+test "limb blend: out-of-reach targets clamp without NaN and repeated runs give the same bits" {
+    let (scene, bind) = bt_rig_data(0.45f32, 0.42f32, 0.92f32)
+    let rig = body_rig(scene, bind)?
+    let hip = bind.node_world[0u64].w_axis.truncate()
+    let far = math.Vec3.new(hip.x + 2.0f32, hip.y, hip.z)
+    let pole = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let s0 = body_scratch(rig)
+    let p0 = bind.clone()
+    let sol0 = limb_solve_weighted(rig, mut s0, mut p0, bt_limb(), far, pole, Option.None, 0.5f32)?
+    assert sol0.status == BodyStatus.Clamped
+    let e0 = p0.node_world[2u64].w_axis.truncate()
+    assert e0.is_finite()
+    // Same inputs twice: same bits.
+    let s1 = body_scratch(rig)
+    let p1 = bind.clone()
+    let sol1 = limb_solve_weighted(rig, mut s1, mut p1, bt_limb(), far, pole, Option.None, 0.5f32)?
+    assert bt_pose_bits_eq(p0, p1)
+    assert sol0.end.x.to_bits() == sol1.end.x.to_bits()
+    // The blended end sits halfway between bind and the clamped solution.
+    let full = limb_ik(rig, bind, bt_limb(), far, pole)?
+    let bind_end = bind.node_world[2u64].w_axis.truncate()
+    let want = bind_end.lerp(full.end, 0.5f32)
+    assert bt_near(e0.x, want.x, 0.0001f32)
+    assert bt_near(e0.y, want.y, 0.0001f32)
+    assert bt_near(e0.z, want.z, 0.0001f32)
+}

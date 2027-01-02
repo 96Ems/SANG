@@ -109,12 +109,19 @@ keys — in O(n) per step.
 `TriMesh { mesh: MeshId }`, `Heightfield { field: HeightfieldId }`.
 `TriMesh` and `Heightfield` are static-only (`shape_is_static_only`, refused
 on dynamic bodies with `StaticShapeOnDynamicBody`).
+`TriMeshShape` also carries `bvh`, the static per-mesh acceleration
+BVH built once by `ShapeStore.add_mesh` (one leaf per triangle, item =
+triangle index, tight bounds, tree margin 0), and `vstart`/`vtris`, the
+vertex -> incident triangles adjacency (CSR, ascending lists) used by
+`tc_edge_planes` for neighbor lookup. Added memory: 2 `BvhNode` per triangle
+(136 bytes) plus 3 u32 per triangle and 4 bytes per vertex for the adjacency.
 
 `WorldConfig` fixes every capacity (`max_bodies`, `max_colliders`, `max_hulls`,
 `max_compounds`, `max_meshes`, `max_heightfields`, `max_hull_points`,
 `max_compound_parts`, `max_mesh_indices`, `max_heightfield_cells`, `max_pairs`,
 `max_contacts`, `broadphase_margin`); `WorldConfig.DEFAULT` sizes a mid-size
-scene.
+scene: `max_mesh_indices` defaults to 300 000 indices (100 000 triangles
+per mesh); larger meshes fail with `CapacityFull` at `add_mesh`.
 
 Queries: `validate_shape`, `shape_local_aabb`, `shape_world_aabb`,
 `shape_support_local`, `shape_volume`. `build_convex_hull(points)`
@@ -139,7 +146,7 @@ torsional combine with the friction rule); `clean_friction` /
 `combine_part_masses` (compounds), `mass_properties_shape` (dispatch on
 `Shape`). All `fails { PhysicsError }` on invalid input.
 
-## Narrowphase — `narrowphase.blood`, `box_box.blood`, `gjk.blood`, `terrain_contact.blood`, `box_field.blood`, `dispatch.blood`
+## Narrowphase — `narrowphase.blood`, `box_box.blood`, `gjk.blood`, `terrain_contact.blood`, `box_field.blood`, `convex_mesh.blood`, `dispatch.blood`
 
 - `ContactPoint { point, normal, penetration, feature }` — `normal` points
   from A to B; `feature` is a persistent id used for warm starting.
@@ -155,6 +162,36 @@ torsional combine with the friction rule); `clean_friction` /
   speculative contacts (negative penetration = negated gap, like `gjk_hint`).
   Sphere and capsule vs heightfield use margin-aware cores with the same
   semantics (`terrain_contact.blood`).
+- Convex vs trimesh (`convex_mesh.blood`): `collide_trimesh_convex` /
+  `collide_convex_trimesh` — sample-point contacts (box corners, cylinder
+  rims + centers, hull vertices) against the candidate triangles. A sample
+  whose projection falls inside a triangle resolves on the face plane at any
+  depth behind it (point samples carry no radius, heightfield semantics) or
+  speculatively within `margin` above it (negative penetration); a sample in
+  an edge/vertex region resolves only within the margin of the feature,
+  through the planes of the triangle and its vertex-sharing neighbors, the
+  minimum signed distance winning (deepest behind-plane = concave pushout,
+  else closest plane below = anti-ghost on coplanar seams, mirroring
+  `tc_resolve`). Feature kinds match `terrain_contact.blood` (0 face within
+  margin, 1 edge/vertex closest plane, 2 behind-plane). One-sided plane
+  semantics: the winding normal marks the solid side. Sampling limits: a pair
+  with no sample within the margin gives an empty manifold (a large box
+  straddling a thin wall can be missed); the reported depth is the deepest
+  sample penetration, not the true shape depth.
+- Candidate triangles for convex, sphere and capsule vs `TriMesh` come from
+  the static per-mesh `bvh` (`BvhTree.query_fixed`, zero-heap fixed buffer,
+  `BVH_FIXED_CAP = 256`): the query box is the accept region padded by a few
+  ulps of the coordinate scale, the exact accept test is re-applied per queried
+  triangle and survivors are sorted ascending, so contacts are bit-identical to
+  the full scan in the same order (proven on 2000 seeded random poses x 6
+  meshes against a reference full scan kept in `convex_mesh_tests.blood`).
+  A query buffer overflow, or more than 128 accepted triangles (convex path),
+  falls back to the full scan. Edge-plane neighbor lookup (`tc_edge_planes`)
+  uses the vertex adjacency built in `add_mesh` (CSR `vstart`/`vtris")
+  instead of scanning every triangle, with the full scan as fallback — also
+  bit-identical. Measured on the 100-crates / 9800-triangle bench (240 moving
+  steps, release, shared machine — indicative): 10.9 ms per step before,
+  5.43 ms per step after the bvh, 0.64 ms per step after the adjacency.
 - Generic convex path: `gjk_distance` (f64 GJK, `GjkDistance { Separated { distance }, Contact }`),
   `collide_convex` (GJK + EPA, `EpaResult { Touching { normal }, Overlap { normal, depth }, Degenerate }`),
   `gjk_hint` (speculative contact within a margin). Both `collide_convex`
@@ -163,19 +200,21 @@ torsional combine with the friction rule); `clean_friction` /
 - `collide_shapes(store, a_shape, a_pose, b_shape, b_pose) -> ShapeManifold
   fails { PhysicsError }` — canonical dispatch by shape rank; pair order is
   normalized by creation sequence so results do not depend on argument order.
-  Fails with `UnsupportedPair` for pairs without a handler (convex vs trimesh)
-  whose tight world AABBs overlap; returns an empty manifold when they are
-  provably separated — explicit, never silent.
+  Every dynamic pair now has a handler; `UnsupportedPair` is no longer
+  raised by the dispatch (the variant remains defined).
 
 ## Broadphase — `broadphase.blood`, `pairs.blood`
 
 `BvhTree` (AVL AABB tree with margins: `insert` / `remove` / `update` /
-`query_into`, `BVH_STACK_CAP = 128`), a static tree for static geometry, and
-a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
+`query_into`, `BVH_STACK_CAP = 128`), plus `query_fixed` (zero-heap variant
+appending item ids into a fixed `[u32; 256]` buffer, `BVH_FIXED_CAP = 256`,
+used by the per-mesh static trees in `TriMeshShape.bvh`), a static tree for
+static geometry, and a canonical sorted pair list (`max_pairs`); brute-force
+parity is tested.
 
 ## Errors — `ids.blood`
 
-`PhysicsError { CapacityFull, InvalidShape, InvalidMass, InvalidInput, StaleId, StaticShapeOnDynamicBody, UnsupportedShape, UnsupportedPair }` — `UnsupportedPair` marks a shape pair with no contact handler yet (raised when the tight world AABBs overlap).
+`PhysicsError { CapacityFull, InvalidShape, InvalidMass, InvalidInput, StaleId, StaticShapeOnDynamicBody, UnsupportedShape, UnsupportedPair }` — `UnsupportedPair` is retained for API compatibility but no pair raises it since convex vs trimesh gained a handler (`convex_mesh.blood`).
 
 ## Hinge joints — `joint.blood`
 
@@ -296,17 +335,52 @@ anchor), axis alignment at velocity level only, and joint types other than
 hinges. The formulas were derived in `joint.blood`, not checked line by line
 against Box2D or Jolt.
 
+## Ball joints — `joint.blood`
+
+`World.add_ball(def: BallDef) -> JointId fails { PhysicsError }` joins two
+bodies (at least one dynamic) at a world anchor taken at creation. The anchor
+is kept coincident (3 linear rows); all three rotations stay free. There is no
+axis, no angle limit and no motor. Contacts between the two bodies are off
+unless `collide_connected: true`. Invalid input fails with
+`PhysicsError.InvalidInput`: same body twice, no dynamic body, non-finite
+anchor.
+
+- `World.joint_angle(id)` returns `.None` for a ball joint (a ball has no
+  single angle).
+- `World.joint_anchor_error(id)`, `World.joint_count()` and
+  `World.remove_joint(id)` work as for hinges.
+- A body still referenced by a ball cannot be removed: `remove_body` fails
+  with `PhysicsError.JointAttached`. Remove the ball first.
+- Solver: the same sub-step as hinges, but a ball runs only the point row
+  (anchor coincidence); the axis, motor and limit rows are skipped. The
+  position projection is shared with hinges.
+- Sleep and cost: same rules as hinges (a sleeping body linked to an awake one
+  wakes up; with no joint in the world every joint function returns at once).
+- Known limits: no cone limit (the relative orientation is unconstrained), no
+  motor, no angle readout. Slider and weld joints are not implemented.
+- Validated by `sang_physics/joint_tests.blood`: spherical pendulum period
+  (within 2 %), energy (not above +1 %), anchor drift (under 1 mm over 10000
+  steps), a five-body chain that stays connected and falls asleep, very
+  different masses (100 kg vs 0.01 kg), removal rules, invalid definitions,
+  collide filter and determinism (same scenario, same checksum).
+- Real user: `examples/physics/main.blood` `sign` command — a shop sign
+  suspended by a ball joint swings like a spherical pendulum with the anchor
+  error at ~0.
+
 ## Known gaps (later lots)
 
-- Convex vs trimesh has no contact handler yet: `collide_shapes` and
-  `World.step` fail with `PhysicsError.UnsupportedPair` when the tight world
-  AABBs of the pair overlap (empty manifold when provably separated).
+- Convex vs trimesh uses sample points (`convex_mesh.blood`): a pair with no
+  sample within the margin gives an empty manifold (a large box straddling a
+  thin wall can be missed), and the reported depth is the deepest sample
+  penetration. One-sided plane semantics: the winding normal marks the solid
+  side, so thin walls must be wound (or duplicated) toward the approaching side.
 - Sphere and capsule vs `TriMesh` have no speculative margin (a fast body can
   sink one sub-step before the contact fires); heightfield pairs have one.
   The `ccd` clamp skips pairs without a distance query (trimesh, heightfield
   targets), so it does not close that gap.
-- Hinge joints only (see "Hinge joints" above). No ball, slider, weld or
-  distance joint, no character controller, ragdoll, cloth or snapshots yet.
+- Hinge and ball joints (see above). No slider, weld or distance joint,
+  no cone limit on balls, no character controller, ragdoll, cloth or
+  snapshots yet.
   Ray/sweep/overlap/closest-point/distance queries live in the separate
   `sang_physics.queries` package (see
   [physics-queries.md](physics-queries.md)); the read-only `World`
