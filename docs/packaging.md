@@ -6,6 +6,7 @@ archive, in one command:
 ```sh
 scripts/package-game courier      # Linux: out/courier-linux-x86_64.tar.gz
 scripts/package-game waves_cli    # Linux: out/waves_cli-linux-x86_64.tar.gz
+scripts/package-game viewer       # Linux: out/viewer-linux-x86_64.tar.gz (rendered game)
 scripts/package-game <game> --platform windows   # Windows: out/<game>-windows-x86_64.zip
 ```
 
@@ -44,14 +45,25 @@ One short file per game in `scripts/games/<game>.json`:
 | `version` | game version written to the manifest |
 | `save_app` | per-user save folder name (protocol `waves`) |
 | `help_args` | arguments that print the help text stored in `HELP.txt` |
-| `protocol`, `args`, `expect` | smoke protocol (`courier` or `waves`), its argument lists and expected outputs |
+| `protocol`, `args`, `expect` | smoke protocol (`courier`, `waves` or `viewer`), its argument lists and expected outputs |
 | `assets` | `{source, dest, license}` files actually used by the game |
-| `native_libs` | `{source, dest, license}` native libraries to bundle; `source` may use `$ENV` variables |
+| `native_libs` | `{source, dest, license}` native libraries to bundle; `source` may use `$ENV` variables (`WGPU_NATIVE_ROOT` defaults to the per-user wgpu-native directory); a `dlopen: true` entry is loaded at runtime instead of being linked |
 | `licenses` | extra `{source, dest}` license files |
 
 `assets`, `native_libs` and `licenses` accept either a list (all
 platforms) or a mapping with `linux` / `windows` keys. Courier declares
-`wgpu_native.dll` and its license for Windows only.
+`wgpu_native.dll` and its license for Windows only; `viewer` declares
+`libwgpu_native.so` in `lib/` on Linux and `wgpu_native.dll` next to the
+program on Windows, the CesiumMan model, and every license (the
+wgpu-native MIT/Apache texts are vendored in `assets/licenses/wgpu-native`
+because the upstream release archives ship none).
+
+The `viewer` protocol reads `args.model` (repo-relative path of the model,
+which must also be declared in `assets`), `args.frames` and optional
+`args.render_args` (extra arguments before `--headless-render`, for example
+["--gpu-3d"] to render through wgpu), and checks `expect.render_line`,
+`expect.gpu_ready`, `expect.min_png_bytes` and optionally
+`expect.triangles` in the render output.
 
 ## Controls (each one fails the command)
 
@@ -65,8 +77,18 @@ platforms) or a mapping with `linux` / `windows` keys. Courier declares
    `ldd` on Linux, `objdump -p` (DLL Name) on Windows when available.
    Every needed library must be in the explicit system whitelist in
    `scripts/package-game` or bundled and declared; anything else fails.
+   A declared bundled library that is not linked (absent from NEEDED)
+   also fails: an `optional=` library is skipped silently by the linker
+   when it cannot be found. The Linux whitelist covers the C library and
+   the desktop libraries a windowed wgpu program links (zlib, freetype,
+   fontconfig, harfbuzz, glib, wayland, xcb, xkbcommon...); the Vulkan
+   loader and the vendor driver are loaded at runtime by wgpu and are
+   checked by the smoke's `LD_DEBUG` pass instead.
 3. **Licenses**: every shipped component has its license file in the
-   archive; a missing one is an error.
+   archive; a missing one is an error. An asset taken from the models
+   tree (`assets/models/`) must also have a row in the hand-maintained
+   registry `assets/models/sources.tsv`: an asset without a known license is
+   an error.
 4. **Archive safety**: no absolute path, no drive letter, no parent
    segment, no backslash, no link entry (outgoing or not).
 5. **Manifest verification**: `scripts/package-game verify <archive>`
@@ -94,7 +116,20 @@ the minimal environment still applies. Protocols:
 - `waves`: play and save, relaunch and resume (`load=tagged`, tick
   advances), simulate a brutal end (dead-pid session marker), check the crash
   report carries `engine_version=` equal to the stamped
-  `engine-version.txt`, then replay the report (`status=crash_same`).
+  `engine-version.txt`, then replay the report (`status=crash_same`);
+- `viewer` (rendered game): headless render from a neutral working
+  directory with the repository, SDK and wgpu-native masked; runtime
+  library check (`LD_DEBUG=libs`: every initialized library comes from the
+  package or a system prefix, which covers the dlopen'd Vulkan loader and
+  driver); open() journal (an `LD_PRELOAD` logger built at smoke time when a
+  C compiler exists): every file opened under the package must be
+  declared in the description and every declared asset must be opened, so
+  a forgotten asset fails both ways; the same render from a relocated
+  path with spaces and accents must be byte-identical, and so must the
+  render produced from the repository (reference render); red proofs then
+  remove the bundled library and a declared asset from a copy of the
+  archive and require a clear message naming what is missing, never a
+  crash.
 
 Saves land in the per-user data folder of the temporary home
 (`save_app`), never in the repository.
@@ -107,8 +142,16 @@ use CRLF line endings; copied files keep their original bytes; manifest
 paths and zip entry names always use forward slashes. The `package-games`
 job in `.github/workflows/windows.yml` is prepared for the orchestrator:
 install Blood and wgpu-native (SHA-256 verified), build the game
-binaries, package with `--binary`, verify both archives, extract them
-and run the launch/play/save/resume smoke.
+binaries (including the viewer), package with `--binary`, verify the
+archives, extract them and run the smokes (launch/play/save/resume for
+`waves_cli` and `courier`, headless render for `viewer`). The viewer
+render needs a graphics adapter: the job stages the Windows SDK
+`dxcompiler.dll`/`dxil.dll` (D3D12 shader compilation) where the loader finds
+them, like the `software-render` job; they are SDK-provided runtime
+components and are not bundled, the same treatment as the Vulkan loader
+on Linux. Windows renders are checked with tolerant thresholds (exit
+code, output line, PNG size): they are not byte-compared across paths or
+against a Linux reference.
 
 ## Limits
 
@@ -123,3 +166,15 @@ and run the launch/play/save/resume smoke.
   binaries; clean-machine installation is tracked separately (ticket #46).
 - The smoke masks the repository and SDK only when user namespaces are
   available.
+- The `viewer` byte-compares assume a deterministic renderer on one
+  machine (proven on the reference GPU); on Windows the comparisons are
+  replaced by tolerant thresholds with an explicit note.
+- The open() journal and the `LD_DEBUG` check are Linux-only (a note is
+  printed elsewhere); the journal needs a C compiler at smoke time,
+  otherwise that one check is skipped with a note.
+- The license registry control covers the models tree
+  (`assets/models/sources.tsv`); assets from other trees rely on their
+  declared license file.
+- Runtime-loaded system components (Vulkan loader and vendor driver on
+  Linux, `dxcompiler.dll`/`dxil.dll` on Windows) are provided by the
+  OS/SDK, not bundled; the smoke checks where they load from.
