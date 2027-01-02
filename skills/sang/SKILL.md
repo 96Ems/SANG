@@ -1395,7 +1395,9 @@ full API is in `docs/api/game.md`:
 - `EventQueue`: FIFO, fixed capacity; `event_push` returns false and bumps the
   public `dropped` counter on overflow (signaled, never silent).
 - `ZoneTrigger`: strict-radius zone, `entered`/`exited`/`fired` edges, `once`
-  latching, arming `delay` in ticks.
+  latching, arming `delay` in ticks, segment examination (a zone crossed
+  within one tick reports `entered`+`exited`; a declared teleport never
+  counts as a crossing).
 - `ObjectiveBook` + `GameRule`: insertion-ordered objectives
   (Pending/Done/Failed), `objective_next` for progression, rules applied
   atomically from drained event kinds.

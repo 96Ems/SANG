@@ -59,17 +59,28 @@ A `TriggerZone` is a center plus half extents on the XZ plane;
 `zone_contains` is the strict radius check `|x - cx| < hx && |z - cz| < hz`,
 so a zone reproduces a proximity test bit for bit and a point exactly on an
 edge is outside. A `ZoneTrigger` watches one point and reports `TriggerEdges`
-(`entered`, `exited`, `fired`) per `trigger_step`. `once` triggers fire at
-most once ever, on the single step where they arm while the point is inside;
-repeating triggers fire every step while the point is inside and armed.
-`delay` counts steps after entry before the trigger arms; leaving early
-cancels the countdown.
+(`entered`, `exited`, `fired`) per `trigger_step`. Each step also examines
+the segment from the previous point to the current one: when both endpoints
+are outside but the segment passes through the zone, the zone was crossed
+within the tick and the step reports `entered` and `exited` together, in
+that order, once each; a crossing fires like an entry (a delay-0 trigger
+arms and fires, a once trigger latches; a longer delay starts its countdown,
+which the same-step exit cancels). A declared teleport never counts as a
+crossing. `once` triggers fire at most once ever, on the single step where
+they arm while the point is inside or crossing; repeating triggers fire
+every step while the point is inside and armed. `delay` counts steps after
+entry before the trigger arms; leaving early cancels the countdown.
 
-- `trigger_new(id, zone, once, delay)` — a fresh trigger, outside, not armed.
-- `trigger_step(mut t, x, z)` — advances one step with the watched point and
-  returns the edges of this step.
+- `trigger_new(id, zone, once, delay)` — a fresh trigger, outside, not armed,
+  no previous point yet.
+- `trigger_step(mut t, x, z)` — advances one step with the watched point,
+  examines the segment from the previous point, and returns the edges of
+  this step.
+- `trigger_step_teleport(mut t, x, z)` — same, but declares a teleport: the
+  segment is not examined and the jump never counts as a crossing.
 - `trigger_latched(t)`, `trigger_inside(t)` — state queries.
-- `trigger_hash(t)` — state fingerprint (configuration and state).
+- `trigger_hash(t)` — state fingerprint (configuration and state, including
+  the previous point).
 
 ## Objectives and rules (objectives.blood)
 

@@ -6,6 +6,7 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- Zone triggers detect a zone crossed within one tick: `trigger_step` examines the segment from the previous point and reports `entered` and `exited` together (once each, in that order); a declared teleport (`trigger_step_teleport`) never counts as a crossing, and null segments, tangency and NaN never cross. Refs #3 point 10.
 - Gameplay components package `sang.game` (issue #3, point 10): persistent ids never reissued (`IdBook`), a bounded ordered event queue with signaled overflow, zone triggers (enter/exit/once/tick delay), ordered objectives with data rules, and entity prefabs with variants and typed resolution errors. The Courier proof (`examples/proofs/`) is converted to it with bit-identical replay fingerprints, and a second command game, `waves` (`examples/waves/`), validates it with victory, defeat, restart, replay, first divergence and minimization. Docs: `docs/api/game.md`. Refs #3 point 10.
 
 ### Fixed
