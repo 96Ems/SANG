@@ -1,0 +1,90 @@
+namespace sang.render
+
+// ============================================================================
+// sang::taa_jitter_tests — pure tests of the sub-pixel camera jitter (point 17,
+// step C2c). The jitter is indexed by the RENDERED-IMAGE number, not the
+// simulation tick: two rendered images can share a tick and the offset must
+// still advance. It applies to the rasterization copy of the view-projection
+// only; culling, the SSR grid anchor, shadow/AO snapping, mouse picking and
+// the UI projection keep the unjittered matrix.
+// ============================================================================
+
+/// Exact matrix equality, field by field.
+fn taa_jitter_same_mat(a: math.Mat4, b: math.Mat4) -> bool {
+    a.x_axis.x == b.x_axis.x && a.x_axis.y == b.x_axis.y && a.x_axis.z == b.x_axis.z && a.x_axis.w == b.x_axis.w
+        && a.y_axis.x == b.y_axis.x && a.y_axis.y == b.y_axis.y && a.y_axis.z == b.y_axis.z && a.y_axis.w == b.y_axis.w
+        && a.z_axis.x == b.z_axis.x && a.z_axis.y == b.z_axis.y && a.z_axis.z == b.z_axis.z && a.z_axis.w == b.z_axis.w
+        && a.w_axis.x == b.w_axis.x && a.w_axis.y == b.w_axis.y && a.w_axis.z == b.w_axis.z && a.w_axis.w == b.w_axis.w
+}
+
+/// f32 tolerance for non-dyadic Halton values (thirds are not exact in f32).
+fn taa_jitter_near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 0.000001f32
+}
+
+/// Orthographic VP mapping world (x, y) to UV ((x / 64) + 0.5, (y / 64) + 0.5)
+/// on a 64 x 64 target, Y up in NDC like taa_reproject_uv: the world origin
+/// projects to the UV center (0.5, 0.5).
+fn taa_jitter_test_vp() -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(2.0f32 / 64.0f32, 0.0f32, 0.0f32, 0.0f32),
+        math.Vec4.new(0.0f32, 2.0f32 / 64.0f32, 0.0f32, 0.0f32),
+        math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+    )
+}
+
+test "taa jitter: the jittered VP shifts the projection by exactly the sub-pixel offset" {
+    let vp = taa_jitter_test_vp()
+    let assert .Some(uv0) = taa_reproject_uv(vp, math.Vec3.ZERO)
+    let jp = taa_jitter_pixels(1u64, 8u32)
+    let j1 = taa_jittered_vp(vp, 1u64, 8u32, 64u32, 64u32)
+    let assert .Some(uv1) = taa_reproject_uv(j1, math.Vec3.ZERO)
+    // UV offset = NDC offset * 0.5 = jitter / size, per axis.
+    assert taa_jitter_near(uv1.x - uv0.x, jp.x / 64.0f32)
+    assert taa_jitter_near(uv1.y - uv0.y, jp.y / 64.0f32)
+    // The offset advances with the rendered-image number...
+    let j2 = taa_jittered_vp(vp, 2u64, 8u32, 64u32, 64u32)
+    assert !taa_jitter_same_mat(j2, j1)
+    // ...and repeats with period count.
+    assert taa_jitter_same_mat(taa_jittered_vp(vp, 9u64, 8u32, 64u32, 64u32), j1)
+    // count 0 or a zero size disables the jitter: the matrix is returned
+    // bit for bit.
+    assert taa_jitter_same_mat(taa_jittered_vp(vp, 7u64, 0u32, 64u32, 64u32), vp)
+    assert taa_jitter_same_mat(taa_jittered_vp(vp, 7u64, 8u32, 0u32, 64u32), vp)
+    assert taa_jitter_same_mat(taa_jittered_vp(vp, 7u64, 8u32, 64u32, 0u32), vp)
+}
+
+test "taa jitter: the SSR grid anchor keeps the unjittered camera" {
+    // Orthographic VP placing the world origin at UI pixel x = 0.625 (which
+    // rounds to 1) on a 64 x 64 target; project_point uses UI coordinates,
+    // Y down, so only the x parity is asserted here.
+    let vp = math.Mat4.from_cols(
+        math.Vec4.new(2.0f32 / 64.0f32, 0.0f32, 0.0f32, 0.0f32),
+        math.Vec4.new(0.0f32, 2.0f32 / 64.0f32, 0.0f32, 0.0f32),
+        math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        math.Vec4.new(-0.98046875f32, -0.96875f32, 0.0f32, 1.0f32),
+    )
+    let p0 = ssr_grid_parity(vp, 64.0f32, 64.0f32)
+    assert p0.anchored
+    assert p0.ox == 1.0f32
+    // Building jittered copies must not disturb the anchor input: the parity
+    // of the unjittered matrix is unchanged.
+    let j1 = taa_jittered_vp(vp, 1u64, 8u32, 64u32, 64u32)
+    let j2 = taa_jittered_vp(vp, 2u64, 8u32, 64u32, 64u32)
+    let p1 = ssr_grid_parity(vp, 64.0f32, 64.0f32)
+    assert p1.anchored == p0.anchored && p1.ox == p0.ox && p1.oy == p0.oy
+    // A leaked jitter WOULD flip the anchor: image 1 shifts the origin by
+    // -0.25 px in x (0.625 -> 0.375, which rounds to 0).
+    let q1 = ssr_grid_parity(j1, 64.0f32, 64.0f32)
+    assert q1.anchored
+    assert q1.ox == 0.0f32
+    // Image 2 shifts x by +0.25 px (0.625 -> 0.875, rounds to 1): same parity
+    // as the unjittered matrix, so only image 1 proves the flip above.
+    let q2 = ssr_grid_parity(j2, 64.0f32, 64.0f32)
+    assert q2.anchored
+    assert q2.ox == 1.0f32
+    // With the jitter disabled the copy is the matrix itself: same anchor.
+    let q0 = ssr_grid_parity(taa_jittered_vp(vp, 5u64, 0u32, 64u32, 64u32), 64.0f32, 64.0f32)
+    assert q0.anchored == p0.anchored && q0.ox == p0.ox && q0.oy == p0.oy
+}
