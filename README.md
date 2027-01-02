@@ -126,6 +126,12 @@ The V1 split extracts pure core packages under `sang/core/`:
   atomic save files and per-user folders (`sang/core/io/saves_io.blood`: `save_read_file`,
   `save_read`, `save_write`, `save_write_checked`, `save_location`, `save_ensure_dir`, `SaveRead`,
   `SaveLocation`).
+  Settings file (`sang/core/io/settings.blood`): versioned validated settings
+  (`SETTINGS_HEADER`, `Settings`, `SettingWarning`, `settings_load`, `settings_save`),
+  atomic writes and a backup copy before overwriting an unreadable file.
+- `sang.core.texts` (`sang/core/texts/`, `caps: []`, no deps): localization text
+  tables (`texts_parse`, `texts_lookup`, `texts_or`, `texts_plural`, `texts_format`,
+  `texts_display_len`).
 - `sang.core.input` (`sang/core/input/`, `caps: []`, no deps): pure input
   state and bindings (`InputEvent`, `KeysState`, actions, `MouseState`,
   gamepad state and dead zones, interaction helpers). Host-event adapters and

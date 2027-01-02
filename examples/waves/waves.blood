@@ -25,6 +25,10 @@
 /// sang.proofs.crash_report_write. After an L command the journaled
 /// words can differ from the loaded log, so a rebuilt replay may
 /// diverge.
+/// Options: --lang en|fr selects the language of the human texts on
+/// stderr and saves it to <save dir>/settings.txt, reloaded at the next
+/// launch; --help prints the localized usage on stderr. Machine lines
+/// (status=, load=, crash_report=) are never translated.
 /// Prints one line with the final status; exit codes: 0 playing or victory,
 /// 4 defeat, 2 invalid command, broken prefab data, id exhaustion or a
 /// refused save/load.
@@ -1057,27 +1061,102 @@ priv fn waves_rerun(bytes: std.bytes.Bytes) -> Option<sang.proofs.CrashFailure> 
 /// a detected brutal end writes a crash report.
 pub fn waves_cli_main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
+    let loc = sang.core.io.save_location("waves")
+    waves_cli_run(args.view_of(), loc)
+}
+
+/// The waves_cli program logic, driven with an explicit argument list and
+/// save location so tests can run it on the in-memory filesystem with
+/// captured stdio. Human texts (help, settings warnings) go to stderr
+/// through the text tables; machine lines (status=, load=, crash_report=)
+/// stay on stdout, byte-identical in every language.
+priv fn waves_cli_run(args: [str], loc: Option<sang.core.io.SaveLocation>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let words: Vec<str> = []
+    let lang_opt: Option<str> = .None
+    let help = false
     let invalid = false
-    let has_io = false
     let i = 0u64
     while i < args.len() {
         let a = args[i]
-        if a != "F" && a != "W" && a != "R" && a != "S" && a != "L" && a != "C" {
+        if a == "--help" {
+            help = true
+        } else if a == "--lang" {
+            if i + 1u64 < args.len() {
+                lang_opt = .Some(args[i + 1u64].clone())
+                i += 1u64
+            } else {
+                invalid = true
+            }
+        } else if waves_word_valid(a) {
+            words.push(a.clone())
+        } else {
             invalid = true
-        }
-        if a == "S" || a == "L" || a == "C" {
-            has_io = true
         }
         i += 1u64
     }
+    if lang_opt is .Some(code) {
+        if !waves_lang_supported(code) {
+            invalid = true
+        }
+    }
+    let langs: Vec<str> = []
+    langs.push("en")
+    langs.push("fr")
+    let settings = sang.core.io.settings_default("en")
+    let warnings: Vec<sang.core.io.SettingWarning> = []
+    let spath = ""
+    if loc is .Some(l) {
+        spath = waves_settings_path(l)
+        let loaded = sang.core.io.settings_load(spath, langs.view_of(), "en")
+        settings = sang.core.io.Settings { lang: loaded.settings.lang.clone() }
+        warnings = loaded.warnings
+    }
+    let lang = settings.lang.clone()
+    if lang_opt is .Some(code) {
+        lang = code.clone()
+    }
     if invalid {
+        waves_print_usage(lang)
         let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=invalid\n")) ?? ()
         return 2u8
     }
-    let loc = sang.core.io.save_location("waves")
+    let has_io = false
+    for w in words {
+        if w == "S" || w == "L" || w == "C" {
+            has_io = true
+        }
+    }
     if has_io && loc is .None {
         let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=no_save_dir\n")) ?? ()
         return 2u8
+    }
+    for w in warnings {
+        waves_print_warning(lang, w)
+    }
+    if lang_opt is .Some(code) {
+        let c = code.clone()
+        if c != settings.lang {
+            if loc is .Some(l) {
+                let saved = try {
+                    sang.core.io.save_ensure_dir(l)?
+                    sang.core.io.settings_save(spath, sang.core.io.Settings { lang: c })?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if saved {
+                    waves_print1(lang, "settings.saved", spath)
+                } else {
+                    waves_print1(lang, "settings.warn.save_failed", spath)
+                }
+            } else {
+                waves_print0(lang, "settings.warn.no_dir")
+            }
+        }
+    }
+    if help {
+        waves_print_help(lang)
+        return 0u8
     }
     let crashdir = ""
     let system = "unknown"
@@ -1106,9 +1185,9 @@ pub fn waves_cli_main() -> u8 needs { std.sys.Host } {
     }
     let code = try {
         if has_io {
-            waves_main_io(args.view_of(), loc, crashdir, system)?
+            waves_main_io(words.view_of(), loc, crashdir, system)?
         } else {
-            waves_main_plain(args.view_of(), crashdir)?
+            waves_main_plain(words.view_of(), crashdir)?
         }
     } catch {
         sang.game.PrefabError.UnknownModel { .. }
@@ -1167,3 +1246,71 @@ pub fn waves_cli_main() -> u8 needs { std.sys.Host } {
     }
     code
 }
+
+// --- localized human texts on stderr (data in waves_texts.blood) ---
+
+/// True when a is a game command word.
+priv fn waves_word_valid(a: str) -> bool {
+    a == "F" || a == "W" || a == "R" || a == "S" || a == "L" || a == "C"
+}
+
+/// The settings file path inside the save folder l.
+priv fn waves_settings_path(l: sang.core.io.SaveLocation) -> str {
+    if l.windows {
+        "${l.dir}\\settings.txt"
+    } else {
+        "${l.dir}/settings.txt"
+    }
+}
+
+/// Prints the localized usage line to stderr.
+priv fn waves_print_usage(lang: str) needs { std.sys.Stdio } {
+    waves_print0(lang, "cli.usage")
+}
+
+/// Prints the localized help to stderr: usage, commands, the objective
+/// with its plural form, and the current language name.
+priv fn waves_print_help(lang: str) needs { std.sys.Stdio } {
+    waves_print_usage(lang)
+    waves_print0(lang, "cli.help.commands")
+    let n: Vec<str> = []
+    n.push(std.text.show(WAVES_COUNT))
+    let obj = sang.core.texts.texts_format(waves_text_plural(lang, "cli.help.objective", WAVES_COUNT), n.view_of())
+    std.sys.Stdio.eprintln(obj)
+    let lname: Vec<str> = []
+    lname.push(waves_text(lang, "lang.name.${lang}"))
+    std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "cli.help.lang"), lname.view_of()))
+}
+
+/// Prints one settings warning, localized, to stderr.
+priv fn waves_print_warning(lang: str, w: sang.core.io.SettingWarning) needs { std.sys.Stdio } {
+    match w {
+        .UnknownKey { line, key } => {
+            let args: Vec<str> = []
+            args.push(key.clone())
+            args.push(std.text.show(line))
+            std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "settings.warn.unknown_key"), args.view_of()))
+        },
+        .InvalidValue { line, key, value } => {
+            let args: Vec<str> = []
+            args.push(value.clone())
+            args.push(key.clone())
+            args.push(std.text.show(line))
+            args.push("en")
+            std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "settings.warn.invalid_value"), args.view_of()))
+        },
+        .BadLine { line } => {
+            let args: Vec<str> = []
+            args.push(std.text.show(line))
+            std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "settings.warn.bad_line"), args.view_of()))
+        },
+        .BadHeader => waves_print0(lang, "settings.warn.bad_header"),
+        .BadVersion { found } => {
+            let args: Vec<str> = []
+            args.push(std.text.show(found))
+            std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "settings.warn.bad_version"), args.view_of()))
+        },
+        .Unreadable => waves_print0(lang, "settings.warn.unreadable"),
+    }
+}
+
