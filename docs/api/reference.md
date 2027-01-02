@@ -973,6 +973,11 @@ armoured-door bake and HDR comparison.
 - taa_history_weight (fn)
 - taa_history_base_weight (fn)
 - taa_blend (fn)
+## Taa — gpu_taa.blood
+
+- gpu_taa_set_enabled (fn)
+- gpu_taa_enabled (fn)
+- gpu_taa_reset (fn)
 ## Wav — sang/assets/audio/wav.blood
 
 - WAV_ERR_IO (const)

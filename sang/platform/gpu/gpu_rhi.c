@@ -350,7 +350,7 @@ static WGPUTextureFormat format_of(uint32_t code) {
 		WGPUTextureFormat_Undefined, WGPUTextureFormat_RGBA8Unorm, WGPUTextureFormat_RGBA8UnormSrgb,
 		WGPUTextureFormat_RGBA16Float, WGPUTextureFormat_RGBA32Float, WGPUTextureFormat_RGB10A2Unorm,
 		WGPUTextureFormat_RG11B10Ufloat, WGPUTextureFormat_Depth32Float, WGPUTextureFormat_R8Unorm,
-		WGPUTextureFormat_BC3RGBAUnorm,
+		WGPUTextureFormat_BC3RGBAUnorm, WGPUTextureFormat_RG16Float,
 	};
 	if (code & 0x80000000u) return (WGPUTextureFormat)(code & 0x7FFFFFFFu);
 	return code < sizeof(formats) / sizeof(formats[0]) ? formats[code] : WGPUTextureFormat_Undefined;
@@ -487,6 +487,7 @@ uint32_t sang_gpu_buffer(uint32_t usage, uint64_t size) {
 static uint64_t texel_bytes(WGPUTextureFormat format) {
 	switch (format) {
 		case WGPUTextureFormat_R8Unorm: return 1u;
+		case WGPUTextureFormat_RG16Float: return 4u;
 		case WGPUTextureFormat_RGBA16Float: return 8u;
 		case WGPUTextureFormat_RGBA32Float: return 16u;
 		default: return 4u; // RGBA8 (linear and sRGB), RGB10A2, RG11B10F, Depth32F

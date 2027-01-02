@@ -1,0 +1,156 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_taa — the temporal anti-aliasing option and its GPU resources
+// (point 17, step C2).
+//
+// The option is OFF by default: while it is off no TAA GPU object exists, a
+// rendered frame is byte-identical to a run without TAA and the live-byte
+// counter is unchanged. gpu_taa_set_enabled(true) allocates the resources
+// lazily, on the next rendered frame (GpuGraph.need_taa): the motion-vector
+// target (RG16F) and the two history targets (RGBA16F). Disabling releases
+// them at once, a render-size change recreates them, gpu_reset returns to
+// the default off state, and a device change forgets the handles so the next
+// frame recreates them.
+//
+// The resolve pass that reads these targets lands in C3. Until then an
+// enabled option only allocates (C2a), writes motion vectors (C2b) and
+// jitters the rasterization (C2c).
+// ============================================================================
+
+// Host array of the option state: one u32 word per entry, stride 4 bytes.
+const GPU_A_TAA: u32 = 45
+// Scope of the TAA GPU objects: reopening it releases the whole group.
+const GPU_SCOPE_TAA: u32 = 48
+// Word indices in GPU_A_TAA.
+const TAA_W_ENABLED: u64 = 0u64
+const TAA_W_IMAGE: u64 = 1u64
+const TAA_W_HISTORY: u64 = 2u64
+const TAA_W_VERSION: u64 = 3u64
+const TAA_W_MOTION_TEX: u64 = 4u64
+const TAA_W_MOTION_VIEW: u64 = 5u64
+const TAA_W_HIST0_TEX: u64 = 6u64
+const TAA_W_HIST0_VIEW: u64 = 7u64
+const TAA_W_HIST1_TEX: u64 = 8u64
+const TAA_W_HIST1_VIEW: u64 = 9u64
+const TAA_W_WIDTH: u64 = 10u64
+const TAA_W_HEIGHT: u64 = 11u64
+const TAA_W_VALID: u64 = 12u64
+
+/// The option state; all zero when never written (the default: off).
+priv fn gpu_taa_words() -> Vec<u32> needs { sang.core.render_api.GpuHost } {
+    let w: Vec<u32> = Vec.filled(16u64, 0u32)
+    let _ = sang.core.render_api.GpuHost.read_u32(GPU_A_TAA, 4, 0u64, mut w.slice_mut(0u64, 16u64))
+    w
+}
+
+priv fn gpu_put_taa_words(w: Vec<u32>) needs { sang.core.render_api.GpuHost } {
+    let _ = sang.core.render_api.GpuHost.set_u32(GPU_A_TAA, 4, w.view_of())
+}
+
+/// Zeroes the resource words of w and bumps the version: the handles are
+/// dead (their scope was reopened or the device went away).
+priv fn gpu_taa_zero_resources(mut w: Vec<u32>) {
+    w[TAA_W_MOTION_TEX] = 0u32
+    w[TAA_W_MOTION_VIEW] = 0u32
+    w[TAA_W_HIST0_TEX] = 0u32
+    w[TAA_W_HIST0_VIEW] = 0u32
+    w[TAA_W_HIST1_TEX] = 0u32
+    w[TAA_W_HIST1_VIEW] = 0u32
+    w[TAA_W_WIDTH] = 0u32
+    w[TAA_W_HEIGHT] = 0u32
+    w[TAA_W_VALID] = 0u32
+    w[TAA_W_VERSION] = w[TAA_W_VERSION] + 1u32
+}
+
+/// Releases the TAA GPU objects and forgets their handles. The option flag
+/// and the rendered-image counter survive; the history does not.
+priv fn gpu_taa_release() needs { sang.core.render_api.GpuHost } {
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA)
+    let w = gpu_taa_words()
+    gpu_taa_zero_resources(mut w)
+    gpu_put_taa_words(w)
+}
+
+/// The TAA resources of the frame: created on the first frame that needs
+/// them while the option is on, released while it is off, recreated when the
+/// render size changes.
+fn GpuGraph.need_taa(g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let w = gpu_taa_words()
+    if w[TAA_W_ENABLED] == 0u32 {
+        if w[TAA_W_MOTION_VIEW] != 0u32 { gpu_taa_release() }
+        return
+    }
+    if w[TAA_W_MOTION_VIEW] != 0u32 && w[TAA_W_WIDTH] == g.width && w[TAA_W_HEIGHT] == g.height { return }
+    let code = GPU_ERR_GPU_INIT
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA)
+    // The scope released the previous objects: forget their handles first,
+    // so a failed creation leaves nothing stale behind.
+    gpu_taa_zero_resources(mut w)
+    gpu_put_taa_words(w)
+    let motion_usage = sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_SRC
+    let motion = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width: g.width, height: g.height, format: sang.core.render_api.GPU_FMT_RG16F, usage: motion_usage })
+    let motion_view = gpu_need(sang.core.render_api.GpuHost.view(gpu_need(motion, code)?), code)?
+    let hist_usage = sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING
+    let hist0 = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width: g.width, height: g.height, format: sang.core.render_api.GPU_FMT_RGBA16F, usage: hist_usage })
+    let hist0_view = gpu_need(sang.core.render_api.GpuHost.view(gpu_need(hist0, code)?), code)?
+    let hist1 = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width: g.width, height: g.height, format: sang.core.render_api.GPU_FMT_RGBA16F, usage: hist_usage })
+    let hist1_view = gpu_need(sang.core.render_api.GpuHost.view(gpu_need(hist1, code)?), code)?
+    w[TAA_W_MOTION_TEX] = motion
+    w[TAA_W_MOTION_VIEW] = motion_view
+    w[TAA_W_HIST0_TEX] = hist0
+    w[TAA_W_HIST0_VIEW] = hist0_view
+    w[TAA_W_HIST1_TEX] = hist1
+    w[TAA_W_HIST1_VIEW] = hist1_view
+    w[TAA_W_WIDTH] = g.width
+    w[TAA_W_HEIGHT] = g.height
+    gpu_put_taa_words(w)
+}
+
+/// Turns the temporal anti-aliasing option on or off. Off by default: while
+/// off, no TAA GPU object exists and frames are byte-identical to a run
+/// without TAA. Enabling allocates the resources on the next rendered frame,
+/// disabling releases them at once.
+pub fn gpu_taa_set_enabled(on: bool) needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    let flag: u32 = if on { 1u32 } else { 0u32 }
+    if w[TAA_W_ENABLED] == flag { return }
+    w[TAA_W_ENABLED] = flag
+    gpu_put_taa_words(w)
+    if !on { gpu_taa_release() }
+}
+
+/// Whether the temporal anti-aliasing option is on (off by default).
+pub fn gpu_taa_enabled() -> bool needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    w[TAA_W_ENABLED] != 0u32
+}
+
+/// Forgets the TAA history: the next frame reprojects nothing (camera cut,
+/// restart). The option flag and the allocated resources are kept.
+pub fn gpu_taa_reset() needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    w[TAA_W_VALID] = 0u32
+    w[TAA_W_HISTORY] = 0u32
+    gpu_put_taa_words(w)
+}
+
+/// Full reset for gpu_reset: option off, resources released, history forgotten.
+fn gpu_taa_reset_all() needs { sang.core.render_api.GpuHost } {
+    gpu_taa_release()
+    let w = gpu_taa_words()
+    w[TAA_W_ENABLED] = 0u32
+    w[TAA_W_IMAGE] = 0u32
+    w[TAA_W_HISTORY] = 0u32
+    w[TAA_W_VALID] = 0u32
+    gpu_put_taa_words(w)
+}
+
+/// The device went away and its objects with it: forget the handles, keep the
+/// option flag, so the next frame recreates the resources.
+fn gpu_taa_forget_device() needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    if w[TAA_W_MOTION_VIEW] == 0u32 { return }
+    gpu_taa_zero_resources(mut w)
+    gpu_put_taa_words(w)
+}

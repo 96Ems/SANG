@@ -1,0 +1,125 @@
+namespace sang.host_tests
+
+// ============================================================================
+// TAA option lifecycle (point 17 C2a): off by default the captured image is
+// byte-identical and no TAA byte is allocated; enabling allocates the motion
+// target (RG16F) and the two histories (RGBA16F) on the next rendered frame,
+// a render-size change recreates them at the new size, disabling releases
+// them, and gpu_reset returns to the default off state. Needs a device:
+// opens a headless window and attaches.
+// ============================================================================
+
+/// One double-sided triangle around the origin, in the z=0 plane.
+fn taa_triangle() -> sang.render.GpuModelData {
+    let data = sang.render.GpuModelData {
+        vertices: Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(3u64),
+        indices: [0u32, 1u32, 2u32],
+        materials: [sang.core.render_api.GpuModelMaterial {
+            base_color: math.Vec4.new(0.6f32, 0.5f32, 0.4f32, 1.0f32),
+            emissive: math.Vec4.new(0.2f32, 0.1f32, 0.05f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+            flags: 1u32,
+            pad: 0u32,
+        }],
+        joint_count: 0u64,
+        primitive_count: 1u64,
+    }
+    let corners: Vec<math.Vec3> = [math.Vec3.new(-0.4f32, -0.4f32, 0.0f32), math.Vec3.new(0.4f32, -0.4f32, 0.0f32), math.Vec3.new(0.0f32, 0.4f32, 0.0f32)]
+    for c in corners {
+        data.vertices.push(sang.core.render_api.GpuSkinVertex {
+            position: c,
+            pad0: 0.0f32,
+            normal: math.Vec3.Z,
+            pad1: 0.0f32,
+            uv: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            pad2: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+            weights: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            mat_pad: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        })
+    }
+    data
+}
+
+/// Stages one frame: identity view-projection, one static instance at the origin.
+fn taa_stage(model: u64) needs { sang.core.render_api.GpuHost } {
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+    assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+}
+
+/// Byte-equality of two captures.
+fn taa_same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "gpu_taa: option off is byte-identical with no TAA bytes, on allocates, resize recreates, off releases" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-lifecycle", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_taa_enabled()
+        let model = sang.render.gpu_upload_static_model(taa_triangle())
+        assert model != 0u64
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+
+        // Off: the reference captures at two sizes, with their live bytes.
+        taa_stage(model)
+        let .Some(off64) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        let live64 = sang.core.render_api.GpuHost.live_bytes()
+        taa_stage(model)
+        let .Some(off32) = sang.render.gpu_offscreen_capture(32u64, 32u64) else { return }
+        let live32 = sang.core.render_api.GpuHost.live_bytes()
+
+        // On: the resources appear on the next rendered frame, at its size.
+        sang.render.gpu_taa_set_enabled(true)
+        assert sang.render.gpu_taa_enabled()
+        taa_stage(model)
+        let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap is .None { return }
+        let live_on64 = sang.core.render_api.GpuHost.live_bytes()
+        // One RG16F motion target (4 bytes per texel) and two RGBA16F
+        // histories (8 bytes per texel), one level each.
+        assert live_on64 - live64 == 64u64 * 64u64 * 4u64 + 2u64 * 64u64 * 64u64 * 8u64
+        taa_stage(model)
+        let cap2 = sang.render.gpu_offscreen_capture(32u64, 32u64)
+        if cap2 is .None { return }
+        let live_on32 = sang.core.render_api.GpuHost.live_bytes()
+        assert live_on32 - live32 == 32u64 * 32u64 * 4u64 + 2u64 * 32u64 * 32u64 * 8u64
+
+        // Off again: released, and the image is byte-identical to the reference.
+        sang.render.gpu_taa_set_enabled(false)
+        assert !sang.render.gpu_taa_enabled()
+        taa_stage(model)
+        let .Some(back64) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        assert taa_same(back64.view_of(), off64.view_of())
+        assert sang.core.render_api.GpuHost.live_bytes() == live64
+
+        // gpu_reset returns to the default off state and releases the resources.
+        sang.render.gpu_taa_set_enabled(true)
+        taa_stage(model)
+        let cap3 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap3 is .None { return }
+        assert sang.core.render_api.GpuHost.live_bytes() == live64 + 64u64 * 64u64 * 4u64 + 2u64 * 64u64 * 64u64 * 8u64
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_taa_enabled()
+        let model2 = sang.render.gpu_upload_static_model(taa_triangle())
+        assert model2 != 0u64
+        taa_stage(model2)
+        let .Some(after_reset) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        assert taa_same(after_reset.view_of(), off64.view_of())
+        assert sang.core.render_api.GpuHost.live_bytes() == live64
+        sang.render.gpu_reset()
+    }
+}
