@@ -133,6 +133,18 @@ overrides) and `.TypeMismatch`.
 - `prefab_get_int(p, field)`, `prefab_get_float(p, field)` — typed accessors
   (fail `.UnknownField`, `.TypeMismatch`).
 
+When to do without: the `proofs` example missions were tried on this
+component — its three static variants (`infiltration`,
+`infiltration_no_jump`, `chase`) driven through a `PrefabSet` and
+`prefab_resolve` instead of the variant index. The attempt added about
+fifty net lines, threaded a fallible `PrefabError` path through the
+generation, run and command functions and their test call sites, and
+broke a direct call in the controller proof, so it was reverted before
+any output comparison. Three static variants read off an index are
+simpler as plain code. `waves` is the real prefab user: its enemy kinds
+genuinely vary per kind (health, move_every, damage) and are resolved
+from the prefab data at state creation.
+
 ## Fingerprints, replay and copy/restore
 
 Each component exposes a `*_hash` (`id_book_hash`, `event_queue_hash`,
