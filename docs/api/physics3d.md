@@ -109,6 +109,12 @@ keys — in O(n) per step.
 `TriMesh { mesh: MeshId }`, `Heightfield { field: HeightfieldId }`.
 `TriMesh` and `Heightfield` are static-only (`shape_is_static_only`, refused
 on dynamic bodies with `StaticShapeOnDynamicBody`).
+`TriMeshShape` also carries `bvh`, the static per-mesh acceleration
+BVH built once by `ShapeStore.add_mesh` (one leaf per triangle, item =
+triangle index, tight bounds, tree margin 0), and `vstart`/`vtris`, the
+vertex -> incident triangles adjacency (CSR, ascending lists) used by
+`tc_edge_planes` for neighbor lookup. Added memory: 2 `BvhNode` per triangle
+(136 bytes) plus 3 u32 per triangle and 4 bytes per vertex for the adjacency.
 
 `WorldConfig` fixes every capacity (`max_bodies`, `max_colliders`, `max_hulls`,
 `max_compounds`, `max_meshes`, `max_heightfields`, `max_hull_points`,
@@ -171,6 +177,20 @@ torsional combine with the friction rule); `clean_friction` /
   with no sample within the margin gives an empty manifold (a large box
   straddling a thin wall can be missed); the reported depth is the deepest
   sample penetration, not the true shape depth.
+- Candidate triangles for convex, sphere and capsule vs `TriMesh` come from
+  the static per-mesh `bvh` (`BvhTree.query_fixed`, zero-heap fixed buffer,
+  `BVH_FIXED_CAP = 256`): the query box is the accept region padded by a few
+  ulps of the coordinate scale, the exact accept test is re-applied per queried
+  triangle and survivors are sorted ascending, so contacts are bit-identical to
+  the full scan in the same order (proven on 2000 seeded random poses x 6
+  meshes against a reference full scan kept in `convex_mesh_tests.blood`).
+  A query buffer overflow, or more than 128 accepted triangles (convex path),
+  falls back to the full scan. Edge-plane neighbor lookup (`tc_edge_planes`)
+  uses the vertex adjacency built in `add_mesh` (CSR `vstart`/`vtris")
+  instead of scanning every triangle, with the full scan as fallback — also
+  bit-identical. Measured on the 100-crates / 9800-triangle bench (240 moving
+  steps, release, shared machine — indicative): 10.9 ms per step before,
+  5.43 ms per step after the bvh, 0.64 ms per step after the adjacency.
 - Generic convex path: `gjk_distance` (f64 GJK, `GjkDistance { Separated { distance }, Contact }`),
   `collide_convex` (GJK + EPA, `EpaResult { Touching { normal }, Overlap { normal, depth }, Degenerate }`),
   `gjk_hint` (speculative contact within a margin). Both `collide_convex`
@@ -185,8 +205,11 @@ torsional combine with the friction rule); `clean_friction` /
 ## Broadphase — `broadphase.blood`, `pairs.blood`
 
 `BvhTree` (AVL AABB tree with margins: `insert` / `remove` / `update` /
-`query_into`, `BVH_STACK_CAP = 128`), a static tree for static geometry, and
-a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
+`query_into`, `BVH_STACK_CAP = 128`), plus `query_fixed` (zero-heap variant
+appending item ids into a fixed `[u32; 256]` buffer, `BVH_FIXED_CAP = 256`,
+used by the per-mesh static trees in `TriMeshShape.bvh`), a static tree for
+static geometry, and a canonical sorted pair list (`max_pairs`); brute-force
+parity is tested.
 
 ## Errors — `ids.blood`
 

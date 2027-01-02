@@ -20,6 +20,15 @@ namespace sang_physics
 // Degenerate triangles are skipped. Normal from the mesh toward the shape;
 // the dispatch wrapper flips it. Feature kinds match terrain_contact.blood:
 // 0 face within margin, 1 edge/vertex closest plane, 2 behind-plane.
+//
+// Candidate triangles come from the static per-mesh bvh built in
+// ShapeStore.add_mesh (one leaf per triangle, tight bounds): the query box
+// is the accept region padded by a few ulps of the coordinate scale so
+// float rounding at the box faces cannot drop an accepted triangle, the
+// exact accept test is re-applied to each queried triangle, and survivors
+// are sorted ascending — the candidate set and order are bit-identical to
+// the full scan. A query buffer overflow, or more than CM_MAX_CAND
+// accepted triangles, falls back to the full scan, exactly like before.
 // ============================================================================
 
 /// Candidate triangle cap per pair; beyond it the full triangle loop runs
@@ -78,27 +87,59 @@ pub fn collide_trimesh_convex(store: ShapeStore, mesh: MeshId, mesh_pose: ShapeP
         cmin = cmin.min(pl)
         cmax = cmax.max(pl)
     }
-    // Candidate triangles: AABB overlap with the cloud bounds + margin,
-    // one-sided on Y (a cloud entirely below keeps the triangle).
+    // Candidate triangles: same accept rule as the full scan (aabb overlap
+    // with the cloud bounds + margin, one-sided on Y), collected through
+    // the mesh bvh instead of scanning every triangle. The query box is
+    // the accept region padded by a few ulps (tc_padded_query); the exact
+    // accept test is re-applied per queried triangle and survivors are
+    // sorted ascending, so the set and order are bit-identical to the full
+    // scan. Query buffer overflow falls back to the full scan below.
     let tri_count = m.indices.len() / 3u64
-    let cand: [u64; 128] = [0u64; 128]
+    let cand: [u64; 256] = [0u64; 256]
     let cand_count = 0u64
     let overflow = false
-    for t in 0..tri_count {
-        let a = m.vertices[m.indices[t * 3u64].to_u64()]
-        let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
-        let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
-        let tmin = a.min(b).min(c)
-        let tmax = a.max(b).max(c)
-        if cmax.x < tmin.x - marg || cmin.x > tmax.x + marg { continue }
-        if cmin.y > tmax.y + marg { continue }
-        if cmax.z < tmin.z - marg || cmin.z > tmax.z + marg { continue }
-        if cand_count < CM_MAX_CAND {
-            cand[cand_count] = t
-            cand_count += 1u64
-        } else {
-            overflow = true
+    let q = tc_padded_query(math.Aabb.new(
+        math.Vec3.new(cmin.x - marg, cmin.y - marg, cmin.z - marg),
+        math.Vec3.new(cmax.x + marg, m.local_aabb.max.y, cmax.z + marg)))
+    let buf: [u32; 256] = [0u32; 256]
+    let qr = m.bvh.query_fixed(q, mut buf) ?? BvhFixedQuery { count: 0u64, overflow: true }
+    if qr.overflow {
+        // Full scan fallback: the pre-acceleration loop, verbatim.
+        for t in 0..tri_count {
+            let a = m.vertices[m.indices[t * 3u64].to_u64()]
+            let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+            let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+            let tmin = a.min(b).min(c)
+            let tmax = a.max(b).max(c)
+            if cmax.x < tmin.x - marg || cmin.x > tmax.x + marg { continue }
+            if cmin.y > tmax.y + marg { continue }
+            if cmax.z < tmin.z - marg || cmin.z > tmax.z + marg { continue }
+            if cand_count < CM_MAX_CAND {
+                cand[cand_count] = t
+                cand_count += 1u64
+            } else {
+                overflow = true
+            }
         }
+    } else {
+        for k in 0..qr.count {
+            let t = buf[k].to_u64()
+            let a = m.vertices[m.indices[t * 3u64].to_u64()]
+            let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+            let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+            let tmin = a.min(b).min(c)
+            let tmax = a.max(b).max(c)
+            if cmax.x < tmin.x - marg || cmin.x > tmax.x + marg { continue }
+            if cmin.y > tmax.y + marg { continue }
+            if cmax.z < tmin.z - marg || cmin.z > tmax.z + marg { continue }
+            if cand_count < CM_MAX_CAND {
+                cand[cand_count] = t
+                cand_count += 1u64
+            } else {
+                overflow = true
+            }
+        }
+        if !overflow { tc_sort_u64_asc(mut cand, cand_count) }
     }
     if cand_count == 0u64 && !overflow { return ShapeManifold.EMPTY }
     let raw: [ContactPoint; 16] = [ContactPoint.ZERO; 16]

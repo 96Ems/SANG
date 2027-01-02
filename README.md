@@ -310,9 +310,12 @@ ballistics against stacks, pins and breakable plates:
 | ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
 | Bottles and pins under fire | Breakable plates under fire |
 
-Current limits: hinge joints only (no ball, slider, weld, distance or ragdoll), and convex shapes against triangle meshes
-have no contact handler — the step fails with an explicit `UnsupportedPair`
-error instead of tunneling silently. The `ccd` clamp covers convex parts;
+Current limits: hinge joints only (no ball, slider, weld, distance or ragdoll).
+Convex shapes against triangle meshes have a sample-point contact handler
+(`convex_mesh.blood`, candidates accelerated by a static per-mesh BVH): a pair
+with no sample within the margin gives an empty manifold (a large box
+straddling a thin wall can be missed), and the reported depth is the deepest
+sample penetration, not the true shape depth. The `ccd` clamp covers convex parts;
 trimesh and heightfield targets rely on their own contact handlers.
 
 ### Movement controller

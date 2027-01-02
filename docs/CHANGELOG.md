@@ -6,6 +6,19 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Changed
+- `sang_physics`: convex, sphere and capsule vs triangle-mesh contacts now
+  collect candidate triangles through a static per-mesh BVH built once in
+  `ShapeStore.add_mesh` (`TriMeshShape.bvh`, `BvhTree.query_fixed`, zero-heap
+  fixed buffer) instead of scanning every triangle per pair, and `tc_edge_planes`
+  finds neighbor triangles through the vertex adjacency built at the same time
+  (`vstart`/`vtris`) instead of scanning every triangle — bit-identical
+  contacts in the same order (proven against a reference full scan on 2000
+  seeded random poses x 6 meshes, kept in `convex_mesh_tests.blood`), with the
+  full scan as fallback on buffer overflow or more than 128 candidates.
+  100 crates / 9800 triangles: 10.9 ms -> 5.43 ms -> 0.64 ms per step
+  (240 moving steps, release, shared machine, indicative); added memory 148
+  bytes per triangle plus 4 bytes per vertex (BVH + vertex adjacency).
+  Refs #3 point 15.
 - `sang.render`: the half-resolution SSR trace grid is anchored to the camera pixel phase on precise orthographic projections (issue #3, point 17). The full-resolution pixel traced inside each 2x2 block now follows the parity of the projected world origin (computed on CPU, passed in `SsrFrame.tile.zw`, previously unused), and the full-resolution add pass undoes the same offset, so the same world points are traced frame after frame under a camera glide. `gpu_surface: puddle reflection stays stable under a one-pixel glide` measures the residue over the reflection mask drop from mean 17.28 / max 98 bytes to 0.00 / 0.00 (the two-pixel level) and asserts it (red without the change). The anchoring applies only when the projection is orthographic (last row 0,0,0,1 within epsilon) and the reference projects to finite coordinates within 65536 px — beyond that, f32 rounding can flip the parity near cell boundaries and add flicker; perspective, degenerate and extreme-distance projections fall back to the historical grid, bit-identical to before (pinned by the `ssr grid parity` unit tests and the far-camera GPU test, red without the guard). Note the fixed image changes very slightly when reflections are active (a different pixel of each 2x2 block is traced); with reflections disabled the render is bit-identical. Refs #3 point 17.
 - Review point 4 — wet-metal rendering compatibility: `env_apply_detail` now scales puddle albedo darkening by `(1 - metallic)`. Compared with 7ff33c7, metal keeps its base color and specular F0 instead of being darkened by the pool, while roughness still drops. This is an intentional rendering change on every existing WET path that calls this function, including merged/static geometry with MODEL_WET off: at full puddle, the former 0.88 base multiplier (0.38 in the legacy branch) becomes 1.0 for metal, so old wet captures can be brighter and are not bit-identical. Dielectric darkening is unchanged, and uploaded opaque R2 models still require MODEL_WET opt-in.
 ### Added
