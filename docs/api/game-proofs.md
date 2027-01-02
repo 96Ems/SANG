@@ -224,3 +224,27 @@ their tick. A game whose rules drain its event queue every tick (such as
 `waves`) keeps a per-tick emitted buffer that is not folded into the state
 hash, because it never influences the future — the same rationale as the
 `EventQueue` head cursor.
+
+### Registered games and facades
+
+- `waves` (`examples/waves/waves.blood`, `waves_game_spec()`): inputs
+  `fire`/`wait`/`restart`, build `waves-1`, 600 ticks max.
+- `door-broken` / `door-fixed` (`examples/proofs/door.blood`,
+  `door_game_spec(fixed)`): inputs `idle`/`north`/`south`/`east`/`west`/`act`,
+  build `door-1`, 200 ticks max; the broken lever sits behind the door,
+  the fixed one is reachable.
+- `game_session_restore(spec, id, log, event_cursor, created_ms, last_ms)` rebuilds
+  a persisted session: the run is re-derived from the log through the spec,
+  never trusted from storage. The CLI facade persists one JSON file per
+  session under `--dir` (metadata plus the hex-encoded log) and restores
+  through it on every command; the MCP facade keeps sessions in the server
+  state and prunes them with `game_sessions_prune`.
+- Facade registries: `mcp_game_spec` (`mcp/game_tools.blood`) and
+  `cli_game_spec` (`cli/game_commands.blood`) map the registered names to
+  specs; adding a game means implementing `GameSpec` in its package and
+  adding one registry line per facade.
+- Proof: `scripts/mcp_contracts.py` drives the real `sang_mcp` stdio server
+  and the real `sang` CLI through a full session (start, play to defeat,
+  observe, assert, export, minimize, replay with the same fingerprint) and
+  validates every real result against the published schemas; transcripts are
+  written under the `--work` directory.
