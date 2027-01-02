@@ -9,6 +9,7 @@ in V1.I and every family lives in an explicit package with no behavior change.
 | Package | Folder | Namespace | Layer | Dependencies | caps / FFI | State |
 | --- | --- | --- | --- | --- | --- | --- |
 | `sang.proofs` | `sang/proofs/` | `sang.proofs` | game proofs | minimal, sang.collision, sang.nav.grid, sang.core.time | `caps: [.Fs]`; test_caps `.Clock`, `.Stdio`, `.Env`, `.Scheduler`; no FFI | extracted in V1.I from the monolith: `replay.blood` (fingerprints, replay logs, crash minimization) and `walk_bot.blood` (traversal bot); 18 tests (14 replay + 4 walk_bot) |
+| `sang.game` | `sang/game/` | `sang.game` | gameplay components | sang.core.base | `caps: []`; no FFI | added for issue #3 point 10: persistent ids, bounded ordered event queue, zone triggers, objectives and data rules, prefabs with variants; 28 tests |
 | `sang.platform.input` | `sang/platform/input/` | `sang.platform.input` | platform | sang.core.input, ui | `caps: []`; FFI `sang_gamepad_*` (`gamepad_host.c`, `gamepad_linux.c`, `gamepad_win.c`, `gamepad.h`; `gamepad_none.c` is a documented stub not compiled by any link); extern service `GamepadHost` + `gamepads_poll`/`gamepads_rumble` and keyboard host-event adapters (`input_host.blood`) | extracted in V1.I from the monolith; 1 C-host smoke test |
 | `sang.collision` | `sang/collision/` | `sang.collision` | collision primitive | math | `caps: []`; no FFI | extracted in V1.1 (45 tests) |
 | `sang.assets.gltf` | `sang/assets/gltf/` | `sang.assets.gltf` | assets | math, sang.assets.textures | `caps: []`; no FFI | extracted in V1.3 (33 tests in package; GPU glb tests live in `sang.host_tests`) |
@@ -57,7 +58,7 @@ in V1.I and every family lives in an explicit package with no behavior change.
 | `sang_viewer` | `viewer/` | `sang_viewer` | tool (program) | sang.assets.textures, sang.assets.gltf, sang.core.input, sang.core.time, math, ui, ui.tokens, sang.core.render_api, sang.platform.gpu, sang.render, sang.scene.render, sang.tools.profiler_cpu, sang.tools.profiler_gpu, minimal | no FFI in its manifest (deps via workspace) | existing; V1.8 profiler dependencies; V1.9 minimal witness + V1.I scene.render wrappers; 0 tests |
 | `sang_editor` | `editor/` | `sang_editor` | tool (program) | sang.assets.gltf, sang.scene, sang.scene.ops, sang.scene.check, sang.scene.runtime, sang.scene.render, sang.render, sang.core.render_api, sang.platform.gpu, math, ui, ui.tokens | `.Fs`, `.Process`, `.Stdio`, `.Clock`, `.Scheduler`, `.Env`; FFI via deps | existing; V1.7 scene packages + allow_ffi on scene.render; V1.I drops sang; 22 tests |
 
-Examples live under `examples/<name>/` as workspace members. Vendor
+Examples live under `examples/<name>/` as workspace members; `proofs` (Courier) and `waves` are command games built on `sang.game` and `sang.proofs`. Vendor
 packages (`math`, `image`, `ui`, `ui.*`, `abi`, `verify`) stay under
 `vendor/`.
 

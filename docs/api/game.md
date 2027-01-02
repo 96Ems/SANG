@@ -1,0 +1,173 @@
+# sang.game — gameplay components
+
+Package `sang.game` (folder `sang/game/`, namespace `sang.game`): small, pure,
+deterministic gameplay components shared by games. No GPU, no clock, no I/O;
+the only dependency is `sang.core.base` (deterministic hash mixer). Every
+component is plain data: clone a game state to snapshot it, restore the clone
+to resume (the pattern that later multiplayer work, issue #53, can build on;
+nothing network-related is provided here).
+
+Games fold the component fingerprints into their own `ProofHasher` and hand
+the resulting `fn(S) -> u64` to `sang.proofs.replay_run`, so same seed + same
+inputs give the same fingerprint chain on the same build and platform.
+
+## Identifiers (ids.blood)
+
+An `IdBook` issues persistent `u64` ids starting at 1; `GAME_ID_NONE` (0)
+means no id. The book only moves forward: `id_create` never issues an id
+twice, not after `id_retire` tombstones it, not after a save/restore (the
+book travels with the game state), not after a restart that keeps the book.
+Retired ids stay valid as historical references: events may still name them
+and `id_live` reports the entity is gone. Restoring an older snapshot rewinds
+issuance to that snapshot; the ids issued after it named entities that no
+longer exist in the restored state, so nothing is reused by mistake within a
+session.
+
+- `id_book_new()` — an empty book; the first `id_create` returns 1.
+- `id_create(mut b)` — issues the next id, in place.
+- `id_retire(mut b, id)` — retires an id; false when never issued or already
+  retired, and changes nothing then.
+- `id_live(b, id)` — whether the id was issued and not retired.
+- `id_book_next(b)` — the id the next `id_create` will issue.
+- `id_book_retired_len(b)` — the number of retired ids.
+- `id_book_hash(b)` — state fingerprint (folds next and the retired ids in
+  order with the `sang.core.base` mixer).
+
+## Events (events.blood)
+
+A `GameEvent` is plain data: a game-defined `kind`, two entity ids (`source`,
+`target`) and a game-defined `value` word. An `EventQueue` preserves emission
+order (FIFO) and refuses pushes beyond its fixed capacity: `event_push`
+returns false and increments the public `dropped` counter, so an overflow is
+signalled by the return value, the counter and the state hash, never
+silently.
+
+- `event_queue_new(capacity)` — a queue holding at most `capacity` pending
+  events (0 refuses every push).
+- `event_capacity(q)`, `event_len(q)` — the fixed capacity and the pending
+  count.
+- `event_push(mut q, e)` — appends; false and `dropped += 1` when full.
+- `event_pop(mut q)` — removes and returns the oldest pending event, or
+  `.None`.
+- `event_at(q, i)` — the i-th pending event (0 = oldest), or `.None`.
+- `event_queue_hash(q)` — state fingerprint (pending events in order plus
+  `dropped`).
+
+## Zone triggers (triggers.blood)
+
+A `TriggerZone` is a center plus half extents on the XZ plane;
+`zone_contains` is the strict radius check `|x - cx| < hx && |z - cz| < hz`,
+so a zone reproduces a proximity test bit for bit and a point exactly on an
+edge is outside. A `ZoneTrigger` watches one point and reports `TriggerEdges`
+(`entered`, `exited`, `fired`) per `trigger_step`. `once` triggers fire at
+most once ever, on the single step where they arm while the point is inside;
+repeating triggers fire every step while the point is inside and armed.
+`delay` counts steps after entry before the trigger arms; leaving early
+cancels the countdown.
+
+- `trigger_new(id, zone, once, delay)` — a fresh trigger, outside, not armed.
+- `trigger_step(mut t, x, z)` — advances one step with the watched point and
+  returns the edges of this step.
+- `trigger_latched(t)`, `trigger_inside(t)` — state queries.
+- `trigger_hash(t)` — state fingerprint (configuration and state).
+
+## Objectives and rules (objectives.blood)
+
+An `ObjectiveBook` keeps `Objective` entries (a game id and its status) in insertion order: `objective_next` is
+the first `Pending` one, so a game can present them as a progression.
+Statuses are `ObjectiveStatus.Pending`, `.Done` and `.Failed`. These
+functions stay infallible (refusals are returned as `Option<ObjectiveError>`,
+`.UnknownId` / `.DuplicateId`) because games call them from tick steps that
+plug into `sang.proofs.replay_run`, whose step contract has no failure
+channel.
+
+- `objective_book_new()`, `objective_add(mut b, id)`,
+  `objective_set(mut b, id, status)`, `objective_status(b, id)`,
+  `objective_next(b)`, `objective_len(b)`, `objective_at(b, i)`,
+  `objectives_all_done(b)`, `objectives_any_failed(b)`.
+- `GameRule { on_kind, objective, status }` — a simple data rule: when an
+  event of kind `on_kind` is drained, the objective takes `status`.
+- `rules_apply(mut b, rules, e)` — applies every matching rule in list order;
+  validates the matching targets first and refuses the whole batch with
+  `.Some(.UnknownId)` before anything is applied.
+- `objective_book_hash(b)` — state fingerprint (objectives in order).
+
+## Prefabs with variants (prefab.blood)
+
+A `PrefabSet` holds the models and the variants of one game, resolved by
+name. A `Prefab` is an entity model as data: a name and an ordered list of
+`PrefabField` (name + `PrefabValue`, `.Int` or `.Float`). A `PrefabVariant`
+names a base model and a list of overrides; `prefab_resolve` produces a new
+`Prefab`, the base fields in order with each override replacing the value of
+the field it names. Everything is data: no code is generated. Variants
+reference base models only; there is no chaining. Resolution and the typed
+accessors fail with `PrefabError`: `.UnknownVariant`, `.UnknownModel`,
+`.UnknownField` (an override naming a field the base does not have),
+`.DuplicateField` and `.TypeMismatch`.
+
+- `prefab_model(set, name)` — the model by name (fails `.UnknownModel`,
+  `.DuplicateField`).
+- `prefab_resolve(set, name)` — the variant resolved over its base (fails
+  `.UnknownVariant`, `.UnknownModel`, `.UnknownField`, `.DuplicateField`).
+- `prefab_get(p, field)` — the value or `.None`.
+- `prefab_get_int(p, field)`, `prefab_get_float(p, field)` — typed accessors
+  (fail `.UnknownField`, `.TypeMismatch`).
+
+## Fingerprints, replay and copy/restore
+
+Each component exposes a `*_hash` (`id_book_hash`, `event_queue_hash`,
+`trigger_hash`, `objective_book_hash`) built on the `sang.core.base` mixer. A
+game folds them into its `ProofHasher` with `sang.proofs.proof_hash_u64` and
+passes the resulting hash function to `sang.proofs.replay_run` together with
+its step and input mapping:
+
+```blood
+fn my_hash(s: MyState) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_u64(mut h, s.tick)
+    sang.proofs.proof_hash_u64(mut h, sang.game.id_book_hash(s.book))
+    sang.proofs.proof_hash_u64(mut h, sang.game.event_queue_hash(s.events))
+    sang.proofs.proof_hash_u64(mut h, sang.game.objective_book_hash(s.objectives))
+    sang.proofs.proof_hasher_value(h)
+}
+```
+
+All component state is plain data, so `.clone()` snapshots a whole game
+state and restoring the clone resumes it deterministically: continuing two
+clones with the same inputs gives identical fingerprint chains (tested in
+the package tests and in both example games).
+
+## Minimal example
+
+The test `game: doc example` in `sang/game/objectives_tests.blood` mirrors
+this snippet (bare in-package names there, `sang.game.` prefixes here): a
+one-shot pickup zone, an event, a rule and an objective.
+
+```blood
+let book = sang.game.id_book_new()
+let player = sang.game.id_create(mut book)
+let obj = sang.game.id_create(mut book)
+let zone = sang.game.TriggerZone { cx: 3.0f32, cz: -1.0f32, hx: 0.4f32, hz: 0.4f32 }
+let trigger = sang.game.trigger_new(player, zone, true, 0u64)
+let events = sang.game.event_queue_new(4u64)
+let objectives = sang.game.objective_book_new()
+let _ = sang.game.objective_add(mut objectives, obj)
+let rules: Vec<sang.game.GameRule> = []
+rules.push(sang.game.GameRule { on_kind: 1u32, objective: obj, status: .Done })
+let edges = sang.game.trigger_step(mut trigger, 3.0f32, -1.0f32)
+if edges.fired {
+    let _ = sang.game.event_push(mut events, sang.game.GameEvent { kind: 1u32, source: player, target: player, value: 0u64 })
+}
+while sang.game.event_len(events) > 0u64 {
+    let e = sang.game.event_pop(mut events)
+    if e is .Some(ev) {
+        let _ = sang.game.rules_apply(mut objectives, rules.view_of(), ev)
+    }
+}
+```
+
+See also: `docs/design/game-components-inventory.md` (what each existing game
+wrote before this package), the `proofs` example (Courier, converted to this
+package with identical replay fingerprints) and the `waves` example (a second
+command game: victory, defeat, restart, replay, first divergence and
+minimization).
