@@ -350,8 +350,10 @@ and uploads remain intact — proven by the neutral path producing the
 reference byte-for-byte, and by `scripts/verify` (all references
 unchanged). When at least one option is active, the HDR deferred pre-pass
 uses a **separate extended lighting pipeline** (concatenated WGSL module
-`SHADOW + ENV + LIGHTING_EXT`) and, for detail/wetness, a **separate
-geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
+`SHADOW + ENV + LIGHTING_EXT`) and, for detail/wetness on merged geometry,
+a **separate geometry pipeline** (`fs_gbuffer_detail`). Uploaded opaque R2
+models keep their original G-buffer write unless `MODEL_WET` is explicitly
+enabled; their fragment else branch is the original write, bit for bit.
 
 1. **Analytical environment (procedural IBL, no cubemap)**: sky / horizon /
    ground (3 linear colors + intensity) + **optional neon band** (color,
@@ -366,7 +368,7 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
    `gpu_env_set_view_directional(true)` + `gpu_env_set_view_dir(dir_toward_
    observer)` use a **constant** direction (orthographic camera) chosen by
    the caller — never deduced from the matrix.
-3. **World-space procedural detail (static geometry only)**: **triplanar**
+3. **World-space procedural detail (merged static geometry by default)**: **triplanar**
    value noise (1 octave, dominant-plane branches) at fine frequency
    (scale x2.4) modulating albedo (`0.82 + 0.36*noise`, reduced contrast)
    and roughness (x0.25): near-subliminal grain/wear, never stains (no
@@ -378,11 +380,15 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
    for API compatibility), scale. **Wetness 0..1**: soft irregular pools
    on up-facing faces (rotated low-frequency value noise, threshold
    `mix(0.78,0.30,w)`, wide transition 0.42, strength `mix(0.55,1,w)`).
-   Textured materials read the glTF metallicRoughness map in the detail
-   pass (row 1 of `mat_normals`: G = roughness multiplier, B = metallic
-   multiplier; slot NONE samples white, so unmapped materials stay
-   bit-identical in IEEE), and the wet albedo darkening is scaled by
-   `puddle * (1 - metallic)`: porous materials darken, metal is spared.
+   Uploaded textured R2 models read their glTF metallicRoughness map in
+   `fs_gbuffer_tex` (row 1 of `mat_normals`: G = roughness multiplier,
+   B = metallic multiplier; slot NONE samples white, so unmapped materials
+   stay bit-identical in IEEE). The merged textured path has no extra-map
+   rows (`need_material_textures` binds the shared NONE table), so it keeps
+   the material factors instead of claiming an MR read that cannot happen.
+   On every wet path, albedo darkening is scaled by `puddle * (1 - metallic)`:
+   porous materials darken, metal is spared. Uploaded opaque models receive
+   this detail only when `gpu_env_set_model_wet_enabled(true)` is also set.
    When a ground map is bound, the map's water level replaces the noise and
    the threshold is `mix(0.86,0.50,w)`: a wide damp rim (`edge-0.52` to
    `edge+0.18`) leads into the pool (`edge-0.10` to `edge+0.42`). The rim
@@ -405,14 +411,15 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
 
 `GpuEnv` uniform `@repr(C)` 752 bytes (47 vec4, align 16), whose size is
 checked by a test; flag bits
-`ENV=1, DETAIL=2, WET=4, FOG=8, VIEWDIR=16, SSAO=32 (internal), NEON=64, IBL=512`.
+`ENV=1, DETAIL=2, WET=4, FOG=8, VIEWDIR=16, SSAO=32 (internal), NEON=64, IBL=512, MODEL_WET=1024`.
 Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 
 | Item | Signature |
 |---|---|
-| `GpuEnvInfo` | fields: flags, env_enabled, neon_enabled, view_directional, detail_enabled, wet_enabled, fog_enabled, fog_ortho, ibl_enabled, wetness, intensity, detail_scale, fog_density |
+| `GpuEnvInfo` | fields: flags, env_enabled, neon_enabled, view_directional, detail_enabled, wet_enabled, fog_enabled, fog_ortho, ibl_enabled, model_wet_enabled, wetness, intensity, detail_scale, fog_density |
 | `gpu_env_set_enabled` / `set_neon_enabled` / `set_detail_enabled` / `set_wet_enabled` / `set_fog_enabled` / `set_view_directional` | `(on: bool) needs { GpuHost }` |
 | `gpu_env_set_ibl_enabled` | `(on: bool) needs { GpuHost }` — analytical split-sum environment reflections (sky radiance blurred by roughness x Karis `EnvBRDFApprox`) added on the default ambient path; off by default (branch not taken, bit-identical), independent of `gpu_env_set_enabled` whose path already includes the term. Energy conservation: the diffuse ambient is scaled by `(1 - Fresnel Schlick)` when IBL is on (same kd as the full env path), AO multiplies both terms, and the sky colors should stay near the scene ambient level (a brighter sky legitimately brightens grazing reflections) |
+| `gpu_env_set_model_wet_enabled` | `(on: bool) needs { GpuHost }` — opt-in world-space detail/wetness on uploaded opaque R2 models in the deferred G-buffer; off by default, WET alone leaves existing model rendering unchanged, and the fragment else branch is the original write bit for bit. The branch also requires DETAIL or WET; MODEL_WET alone does not switch the lighting pass |
 | `gpu_env_set_colors` | `(sky, horizon, ground: math.Vec3, intensity: f32)` — linear colors, negative/NaN ignored |
 | `gpu_env_set_neon` | `(color: math.Vec3, dir_xz: math.Vec2, intensity: f32, sharpness: f32)` — direction normalized, zero/negative/NaN ignored |
 | `gpu_env_set_view_dir` | `(dir: math.Vec3)` — direction TOWARD the observer, normalized with guard |
@@ -456,7 +463,8 @@ unreached and the expected rain difference is 0 bytes — confirmed.
 **Honest limits**: **analytical** IBL (no cubemap or physical integration);
 heuristic specular blur (gradient/neon widening), not a real convolution;
 neon = directional band model, not a skyline; detail/wetness only on the
-G-buffer path (not skinned meshes, not forward paths); deterministic
+G-buffer path (not forward paths); uploaded opaque R2 models require the
+opt-in MODEL_WET flag (off by default), merged geometry uses DETAIL/WET; deterministic
 procedural noise (no textures); puddles only appear on `n.y > 0.15` faces;
 fog applied before tonemap (background/clear is not fogged); environment
 is not "darkened" by shadows (no ambient occlusion — see SSAO below).
