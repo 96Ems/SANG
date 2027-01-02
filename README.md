@@ -538,6 +538,7 @@ are real memory costs.
   diverging tick.
 - **Crash replays** (`sang/proofs/replay.blood`): a failure is captured with its input log
   and minimized by delta debugging: first the inputs of a chunk are idled (the log keeps its length), then chunks of the whole log are removed; every candidate is replayed before it is accepted.
+- **Crash reports** (`sang/proofs/crash_report.blood`): complete inputs are appended during the run and replay is compared with origin steps and fingerprints, including save checkpoints; partial tails are flagged and incomplete replays are refused. `waves_cli C` prints the replayed fingerprint or the first divergent step.
 - **Prefix exploration** (`sang/proofs/explore.blood`): a light Go-Explore search over
   a game-defined cell archive, within a replay budget. It returns the log that reaches
   the goal, or "not reached in budget"; it never claims a state is impossible.

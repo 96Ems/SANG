@@ -81,6 +81,19 @@ priv fn cr_report(error: str, step: u64, journal: [u8], replay: [u8]) -> CrashRe
     }
 }
 
+priv fn cr_same(r: CrashReproduce, want_step: u64, want_fp: u64) -> bool {
+    match r {
+        .SameErrorAtSameStep { step, fingerprint } => step == want_step && fingerprint == want_fp,
+        .NoReport | .UnreadableReport | .IncompleteReplay | .DivergedAt { .. } => false,
+    }
+}
+
+priv fn cr_diverged(r: CrashReproduce, want_step: u64) -> bool {
+    match r {
+        .DivergedAt { step } => step == want_step,
+        .NoReport | .UnreadableReport | .IncompleteReplay | .SameErrorAtSameStep { .. } => false,
+    }
+}
 priv fn cr_rerun_same(_b: std.bytes.Bytes) -> Option<CrashFailure> {
     .Some(CrashFailure { error: "ReplayError.Corrupt", step: 0u64 })
 }
@@ -195,7 +208,7 @@ test "crash: reports ring through bounded slots and the newest round-trips" {
         let jl = std.bytes.of_str("tick=1\n")
         assert cr_contains(txt.view_of(), jl.view_of())
         let r = crash_reproduce(d, cr_rerun_e9)?
-        assert r == .SameErrorAtSameStep
+        assert cr_same(r, 9u64, 0u64)
     }
 }
 
@@ -208,13 +221,13 @@ test "crash: reproduce distinguishes same error at same step, diverged, no repor
         let rp = std.bytes.of_str("replay")
         let _slot = crash_report_write(d, cr_report("ReplayError.Corrupt", 0u64, jr.view_of(), rp.view_of()))?
         let r1 = crash_reproduce(d, cr_rerun_same)?
-        assert r1 == .SameErrorAtSameStep
+        assert cr_same(r1, 0u64, 0u64)
         let r2 = crash_reproduce(d, cr_rerun_step)?
-        assert r2 == .Diverged
+        assert cr_diverged(r2, 1u64)
         let r3 = crash_reproduce(d, cr_rerun_name)?
-        assert r3 == .Diverged
+        assert cr_diverged(r3, 0u64)
         let r4 = crash_reproduce(d, cr_rerun_none)?
-        assert r4 == .Diverged
+        assert cr_diverged(r4, 0u64)
         let junk = std.bytes.of_str("junk")
         std.sys.Fs.write("${d}/report-0/report.bin", junk)?
         let r5 = crash_reproduce(d, cr_rerun_same)?
@@ -267,8 +280,14 @@ test "crash: the report stays bounded and flags a truncated replay or journal" {
         assert cr_contains(txt.view_of(), rt.view_of())
         let jt = std.bytes.of_str("journal_truncated=1")
         assert cr_contains(txt.view_of(), jt.view_of())
-        let bin = std.sys.Fs.read_regular_bounded("${d}/report-0/report.bin", CRASH_REPORT_MAX_BYTES + CRASH_REPLAY_MAX_BYTES + 64u64)?
-        assert bin.len() <= 8u64 + 4u64 + 4u64 + 1u64 + 8u64 + 8u64 + CRASH_REPLAY_MAX_BYTES + 8u64
+        let bin = std.sys.Fs.read_regular_bounded("${d}/report-0/report.bin", CRASH_REPORT_MAX_BYTES)?
+        assert bin.len() == 58u64
+        let inputs = std.sys.Fs.read_regular_bounded("${d}/report-0/inputs.bin", CRASH_REPLAY_MAX_BYTES + 1u64)?
+        assert inputs.len() == CRASH_REPLAY_MAX_BYTES
+        let ri = std.bytes.of_str("replay_incomplete=1")
+        assert cr_contains(txt.view_of(), ri.view_of())
+        let reproduced = crash_reproduce(d, cr_rerun_e9)?
+        assert reproduced == .IncompleteReplay
     }
 }
 
@@ -382,10 +401,49 @@ test "crash: reproduce compares the state fingerprint when both sides carry one"
         }
         let _slot = crash_report_write(d, rep)?
         let r1 = crash_reproduce(d, cr_rerun_e9fp77)?
-        assert r1 == .SameErrorAtSameStep
+        assert cr_same(r1, 9u64, 77u64)
         let r2 = crash_reproduce(d, cr_rerun_e9fp78)?
-        assert r2 == .Diverged
+        assert cr_diverged(r2, 9u64)
         let r3 = crash_reproduce(d, cr_rerun_e9)?
-        assert r3 == .SameErrorAtSameStep
+        assert cr_diverged(r3, 9u64)
+    }
+}
+
+test "crash: an incomplete replay is refused instead of compared" {
+    provide { std.sys.MemFs } {
+        let d = "cr10"
+        let jr = std.bytes.of_str("tick=1")
+        let rp = std.bytes.of_str("replay")
+        let rep = cr_report("E9", 9u64, jr.view_of(), rp.view_of())
+        rep.replay_incomplete = true
+        let _slot = crash_report_write(d, rep)?
+        let r = crash_reproduce(d, cr_rerun_e9)?
+        assert r == .IncompleteReplay
+    }
+}
+
+test "crash: journal truncation and input-only brutal ends are persisted" {
+    provide { std.sys.MemFs } {
+        let d = "cr11"
+        crash_session_begin(d)?
+        let j = crash_journal_new(2u64)
+        let l1 = std.bytes.of_str("l1")
+        let l2 = std.bytes.of_str("l2")
+        let l3 = std.bytes.of_str("l3")
+        crash_journal_push_file(mut j, "${d}/journal.log", l1.view_of())?
+        crash_journal_push_file(mut j, "${d}/journal.log", l2.view_of())?
+        crash_journal_push_file(mut j, "${d}/journal.log", l3.view_of())?
+        crash_journal_flush_file(mut j, "${d}/journal.log")?
+        assert crash_journal_read_truncated("${d}/journal.log")?
+        let raw = crash_journal_read_file("${d}/journal.log")?
+        let expected = cr_str_vec("l2\nl3\n")
+        assert cr_bytes_eq(raw.view_of(), expected.view_of())
+        let d2 = "cr12"
+        std.sys.Fs.make_dir_all(d2)?
+        let inputs = std.bytes.of_str("header")
+        std.sys.Fs.write("${d2}/inputs.bin", inputs)?
+        assert crash_prior_brutal_end(d2)?
+        crash_session_end_clean(d2)?
+        assert !crash_prior_brutal_end(d2)?
     }
 }
