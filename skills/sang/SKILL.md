@@ -113,7 +113,7 @@ the `@export("sang_gpu_frame")` hook in `sang/scene/render/gpu_hook.blood`
 `sang.render` (`sang/render/`, `caps: []`, test_caps `.Fs`, no FFI): GPU
 pipeline, HDR, water, shadows, post, textures, cameras (`Camera`,
 `OrthoCamera`, `OrbitCamera`), `ModelTransform`, WGSL shaders, the synchronous
-resource loader (`resource_load_one` / `resource_load_sync`, `RES_*`), the CPU
+resource loader (`resource_load_one` / `resource_load_sync`, `RES_*`, quality variants via `base_level`), the CPU
 triangle batcher (`ProcBatch`, `proc_batch_*`, including `proc_batch_cost`, the render
 cost of a batch computed without a GPU), `glb_gpu.blood`,
 `glb_render.blood`, `mesh.blood` and `mouse_host.blood` (host mouse adapters
@@ -285,7 +285,7 @@ let id = sang.render.gpu_upload_static_model(bound)
 // gpu_submit_static_instance(id, matrix, tint) with any Mat4.
 ```
 
-Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
+Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`, quality level `base_level`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
 
 Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader. Same for metallicRoughness, occlusion and emissive maps. The non-textured legacy `glb_load_model` path intentionally ignores textureInfo contents for pre-R6 compatibility; use a textured loader for validation or rendering.
 

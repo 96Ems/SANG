@@ -22,6 +22,26 @@ priv fn pump(mut reg: sang.core.resources.ResourceRegistry, mut core: sang.core.
     sent
 }
 
+/// Pump variant that records the base_level of every request it drains, so
+/// tests can prove which quality level an emission carried.
+priv fn pump_level(mut reg: sang.core.resources.ResourceRegistry, mut core: sang.core.resources.Residency, req: std.sync.Channel<sang.render.ResourceRequest>, res: std.sync.Channel<sang.render.ResourceResult>, budget: u64, mut levels: Vec<u64>) -> u64 needs { std.sys.Fs, sang.core.render_api.GpuHost } {
+    let sent = sang.core.resources.resource_poll_resident(mut reg, mut core, req, res, budget)
+    let drained = 0u64
+    while drained < 64u64 {
+        let got = req.try_recv()
+        match move got {
+            .Ok(r) => {
+                levels.push(r.base_level)
+                let result = sang.render.resource_load_one(r)
+                sang.core.resources.resource_test_inject(mut reg, move result)
+                drained += 1u64
+            },
+            .Err(_) => { break },
+        }
+    }
+    sent
+}
+
 priv fn drain_req(req: std.sync.Channel<sang.render.ResourceRequest>) {
     let drained = 0u64
     while drained < 1024u64 {
@@ -266,14 +286,14 @@ test "residency wiring: a freed GPU slot reused leaves the old id invalid" {
     provide { sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
         sang.render.gpu_reset()
         let base = sang.render.gpu_live_counts()
-        let a = sang.render.resource_load_sync("assets/models/goblin.glb", 1u64)
+        let a = sang.render.resource_load_sync("assets/models/goblin.glb", 1u64, 0u64)
         assert a.err == sang.render.RES_ERR_NONE
         let old_id = a.model_id
         assert old_id != 0u64
         let old_slot = old_id & 0xFFFFu64
         assert sang.render.gpu_free_model(old_id)
         for t in a.tex_ids { assert sang.render.gpu_free_texture(t) }
-        let b = sang.render.resource_load_sync("assets/models/giant.glb", 2u64)
+        let b = sang.render.resource_load_sync("assets/models/giant.glb", 2u64, 0u64)
         assert b.err == sang.render.RES_ERR_NONE
         let new_id = b.model_id
         assert new_id != 0u64
@@ -1020,6 +1040,102 @@ test "residency wiring: a warm wait reaches the registry as temporary and clears
         assert sang.core.resources.resource_release(mut reg, id2)
         let _ = pump(mut reg, mut core, req, res, 65536u64)
         assert core.ram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
+
+test "residency wiring: a quality level rides the request and shrinks the payload" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        let core = sang.core.resources.residency_new(100000000u64, 100000000u64, 0u64)
+        let id0 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, 1000u64, 1000u64, 1000u64)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        // Level 0 reference load.
+        let g0 = 0u64
+        while g0 < 100000u64 {
+            let _ = pump(mut reg, mut core, req, res, 65536u64)
+            if sang.core.resources.resource_state(reg, id0) == sang.render.RES_ACTIVE { break }
+            g0 += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id0) == sang.render.RES_ACTIVE
+        let pb0 = reg.entries[0u64].payload_bytes
+        let n0 = reg.entries[0u64].textures.len()
+        assert n0 > 0u64
+        let w0: Vec<u64> = []
+        let h0: Vec<u64> = []
+        let l0: Vec<u64> = []
+        let c0: Vec<u64> = []
+        let t = 0u64
+        while t < n0 {
+            w0.push(reg.entries[0u64].textures[t].width)
+            h0.push(reg.entries[0u64].textures[t].height)
+            l0.push(reg.entries[0u64].textures[t].levels)
+            c0.push(reg.entries[0u64].textures[t].chain.len())
+            t += 1u64
+        }
+        // Unknown id is refused; a known id takes the level.
+        assert !sang.core.resources.resource_set_base_level(mut reg, 99u64, 1u64)
+        assert sang.core.resources.resource_set_base_level(mut reg, id0, 1u64)
+        assert reg.entries[0u64].base_level == 1u64
+        // Release and let the plan re-emit: the re-emission must carry the
+        // level, and the reloaded payload must drop exactly the skipped
+        // level-0 bytes of every texture.
+        assert sang.core.resources.resource_release(mut reg, id0)
+        let levels: Vec<u64> = []
+        let g1 = 0u64
+        while g1 < 100000u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 65536u64, mut levels)
+            if sang.core.resources.resource_state(reg, id0) == sang.render.RES_ACTIVE { break }
+            g1 += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id0) == sang.render.RES_ACTIVE
+        assert levels.len() > 0u64
+        let li = 0u64
+        while li < levels.len() {
+            assert levels[li] == 1u64
+            li += 1u64
+        }
+        let pb1 = reg.entries[0u64].payload_bytes
+        assert pb1 < pb0
+        let dropped = 0u64
+        let t2 = 0u64
+        while t2 < n0 {
+            let want = if 1u64 < l0[t2] { 1u64 } else { l0[t2] - 1u64 }
+            assert reg.entries[0u64].textures[t2].levels == l0[t2] - want
+            let skip = sang.render.tex_level_offset(w0[t2], h0[t2], want)
+            assert reg.entries[0u64].textures[t2].chain.len() == c0[t2] - skip
+            dropped += skip
+            t2 += 1u64
+        }
+        assert pb0 - pb1 == dropped
+        // resource_request_level stamps the level on the request and entry.
+        let id9 = sang.core.resources.resource_request_level(mut reg, req, "assets/models/giant.glb", 2u64)
+        assert id9 != 0u64
+        let got = req.try_recv()
+        match move got {
+            .Ok(rq) => {
+                assert rq.base_level == 2u64
+                let rr = sang.render.resource_load_one(rq)
+                sang.core.resources.resource_test_inject(mut reg, move rr)
+            },
+            .Err(_) => { assert false },
+        }
+        // Cleanup.
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id0)
+        assert sang.core.resources.resource_release(mut reg, id9)
+        let _ = pump(mut reg, mut core, req, res, 65536u64)
         let after = sang.render.gpu_live_counts()
         assert after.models == base.models
         assert after.textures == base.textures

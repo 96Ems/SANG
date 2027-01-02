@@ -168,11 +168,21 @@ sending, as `resload.result ...` and per-model `resload.model ...` lines.
 
 ## Synchronous mode
 
-`sang.render.resource_load_sync(path, id)` does the whole pipeline on the
+`sang.render.resource_load_sync(path, id, base_level)` does the whole pipeline on the
 calling thread (same code path as the worker, minus the channels) and
 registers immediately through the one-shot upload APIs. It returns
 `SyncLoad { err: u64, message: str, model_id: u64, tex_ids: Vec<u64>, palette: Vec<math.Mat4> }`
 (`err == RES_ERR_NONE` on success, otherwise `message` explains the failure).
+
+Quality variants: `base_level` (0 = full quality, the default) skips the
+first mip levels of every texture of the model, bounded by each chain so a
+1x1 texture keeps its last level. The staged chain is the exact byte tail of
+the full chain (copied, never re-encoded), so level 0 stays bit-identical and
+`gpu_texture_register_staged` accepts the smaller chain unchanged. The async
+path carries the same level: `resource_request_level` stamps it on the request
+and `ResourceEntry.base_level` keeps it across re-emissions and hot reload.
+Measured on `assets/models/goblin.glb`: 5460 bytes of texture chains at level 0,
+1364 at level 1, 340 at level 2.
 Since V1.7 the synchronous loader pipeline (`resource_load_one`,
 `resource_load_sync`, `ResourceRequest`, `ResourceResult`,
 `PendingTexture`, `SyncLoad`, `RES_*`, `res_assign_slots`) lives in
