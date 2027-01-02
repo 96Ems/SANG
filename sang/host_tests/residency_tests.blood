@@ -1146,3 +1146,355 @@ test "residency wiring: a quality level rides the request and shrinks the payloa
         std.sync.Channel.release(move res)
     }
 }
+// ==========================================================================
+// Step 3 — automatic quality policy tests (roadmap point 14, issue #3).
+// ==========================================================================
+
+/// Measures the payload bytes of goblin.glb loaded at the given base level
+/// with huge budgets, then releases everything. Calibrates the quality
+/// policy tests against the real measured sizes of the repo asset.
+priv fn measure_pb(level: u64) -> u64 needs { std.sys.Fs, sang.core.render_api.GpuHost } {
+    let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+    let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+    let reg = sang.core.resources.resource_registry_new()
+    let core = sang.core.resources.residency_new(100000000u64, 100000000u64, 0u64)
+    let id = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, 100u64, 100u64, 100u64)
+    assert sang.core.resources.resource_set_base_level(mut reg, id, level)
+    sang.core.resources.residency_set_zone(mut core, 1u64)
+    let g = 0u64
+    while g < 100000u64 {
+        let _ = pump(mut reg, mut core, req, res, 1048576u64)
+        if sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE { break }
+        g += 1u64
+    }
+    assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE
+    let pb = reg.entries[0u64].payload_bytes
+    sang.core.resources.residency_set_zone(mut core, 0u64)
+    assert sang.core.resources.resource_release(mut reg, id)
+    let _ = pump(mut reg, mut core, req, res, 1048576u64)
+    assert core.ram_used == 0u64
+    assert core.vram_used == 0u64
+    drain_req(req)
+    std.sync.Channel.release(move req)
+    std.sync.Channel.release(move res)
+    pb
+}
+
+test "residency wiring: an over-tight VRAM budget loads at reduced quality instead of refusing" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let pb0 = measure_pb(0u64)
+        let pb1 = measure_pb(1u64)
+        assert pb0 > pb1
+        assert pb1 > 1000u64
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        // Policy on: the budget fits the measured level-1 payload only.
+        let reg = sang.core.resources.resource_registry_new()
+        reg.quality_max = 1u64
+        reg.quality_margin = 4096u64
+        let core = sang.core.resources.residency_new(100000000u64, pb1, 0u64)
+        let id = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, pb0, pb0, pb0)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let levels: Vec<u64> = []
+        let g = 0u64
+        while g < 100000u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            if sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE { break }
+            g += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE
+        assert reg.entries[0u64].base_level == 1u64
+        assert reg.entries[0u64].payload_bytes == pb1
+        assert reg.last_refusal == 0u64
+        assert levels.len() == 1u64
+        assert levels[0u64] == 1u64
+        // Ten more ticks: no re-emission, no refusal, counter at the budget.
+        let gen = reg.entries[0u64].generation
+        let t = 0u64
+        while t < 10u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            t += 1u64
+        }
+        assert levels.len() == 1u64
+        assert reg.entries[0u64].generation == gen
+        assert reg.entries[0u64].base_level == 1u64
+        assert reg.last_refusal == 0u64
+        assert core.vram_used == pb1
+        // Policy off: the same budget refuses definitively and never loads.
+        let reg2 = sang.core.resources.resource_registry_new()
+        let core2 = sang.core.resources.residency_new(100000000u64, pb1, 0u64)
+        let id2 = sang.core.resources.resource_request_zone(mut reg2, mut core2, "assets/models/goblin.glb", 1u64, pb0, pb0, pb0)
+        sang.core.resources.residency_set_zone(mut core2, 1u64)
+        let g2 = 0u64
+        while g2 < 5u64 {
+            let _ = pump(mut reg2, mut core2, req, res, 1048576u64)
+            g2 += 1u64
+        }
+        assert reg2.last_refusal == 2u64
+        assert reg2.last_refusal_wait == 0u64
+        assert sang.core.resources.resource_state(reg2, id2) == sang.render.RES_PENDING
+        // Cleanup: every counter back to baseline.
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id)
+        sang.core.resources.residency_set_zone(mut core2, 0u64)
+        assert sang.core.resources.resource_release(mut reg2, id2)
+        let _ = pump(mut reg, mut core, req, res, 1048576u64)
+        let _ = pump(mut reg2, mut core2, req, res, 1048576u64)
+        assert core.ram_used == 0u64
+        assert core.vram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
+
+test "residency wiring: a still over-tight budget is refused with the definitive reason at the quality cap" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let pb0 = measure_pb(0u64)
+        let pb1 = measure_pb(1u64)
+        assert pb0 > pb1
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        reg.quality_max = 1u64
+        reg.quality_margin = 4096u64
+        // One byte under the measured level-1 payload: even the cap cannot fit.
+        let core = sang.core.resources.residency_new(100000000u64, pb1 - 1u64, 0u64)
+        let id = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, pb0, pb0, pb0)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let levels: Vec<u64> = []
+        let g = 0u64
+        while g < 100000u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            if reg.last_refusal == 2u64 { break }
+            g += 1u64
+        }
+        assert reg.last_refusal == 2u64
+        assert reg.last_refusal_wait == 0u64
+        assert reg.entries[0u64].base_level == 1u64
+        assert levels.len() == 1u64
+        assert levels[0u64] == 1u64
+        // The refusal is definitive: it persists, the send finishes, nothing re-emits.
+        let gen = reg.entries[0u64].generation
+        let t = 0u64
+        while t < 5u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            assert reg.last_refusal == 2u64
+            t += 1u64
+        }
+        // The definitive refusal holds the send: the entry stays READY, accepted
+        // at the reduced level with its measured payload, and nothing re-emits.
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_READY
+        assert reg.entries[0u64].payload_bytes == pb1
+        assert levels.len() == 1u64
+        assert reg.entries[0u64].generation == gen
+        // Cleanup.
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id)
+        let _ = pump(mut reg, mut core, req, res, 1048576u64)
+        assert core.ram_used == 0u64
+        assert core.vram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
+test "residency wiring: quality upgrades only with the margin and never oscillates over 100 ticks" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let pb0 = measure_pb(0u64)
+        let pb1 = measure_pb(1u64)
+        assert pb0 > pb1
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        reg.quality_max = 1u64
+        reg.quality_margin = 4096u64
+        let core = sang.core.resources.residency_new(100000000u64, pb1, 0u64)
+        let id = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, pb0, pb0, pb0)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let levels: Vec<u64> = []
+        let g = 0u64
+        while g < 100000u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            if sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE { break }
+            g += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE
+        assert reg.entries[0u64].base_level == 1u64
+        // The margin blocks the upgrade: budget one byte under what it needs.
+        core.vram_budget = 4u64 * pb1 + 4096u64 - 1u64
+        let t0 = 0u64
+        while t0 < 5u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            t0 += 1u64
+        }
+        assert reg.entries[0u64].base_level == 1u64
+        assert levels.len() == 1u64
+        // Margin met: the policy raises the entry back to full quality.
+        core.vram_budget = 4u64 * pb1 + 4096u64
+        let g2 = 0u64
+        while g2 < 100000u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            if reg.entries[0u64].base_level == 0u64 && sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE { break }
+            g2 += 1u64
+        }
+        assert reg.entries[0u64].base_level == 0u64
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE
+        assert levels.len() == 2u64
+        assert levels[1u64] == 0u64
+        assert reg.entries[0u64].payload_bytes == pb0
+        // Back to the tight budget: the policy lowers the quality again.
+        core.vram_budget = pb1
+        let g3 = 0u64
+        while g3 < 100000u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            if reg.entries[0u64].base_level == 1u64 && sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE { break }
+            g3 += 1u64
+        }
+        assert reg.entries[0u64].base_level == 1u64
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE
+        assert levels.len() == 3u64
+        assert levels[2u64] == 1u64
+        // 100 ticks at the threshold: no oscillation, no re-emission, no refusal.
+        let gen = reg.entries[0u64].generation
+        let t = 0u64
+        while t < 100u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            assert reg.last_refusal == 0u64
+            t += 1u64
+        }
+        assert reg.entries[0u64].base_level == 1u64
+        assert reg.entries[0u64].generation == gen
+        assert levels.len() == 3u64
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE
+        assert core.vram_used == pb1
+        // Cleanup.
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id)
+        let _ = pump(mut reg, mut core, req, res, 1048576u64)
+        assert core.ram_used == 0u64
+        assert core.vram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
+
+test "residency wiring: 100 zone changes with the quality policy grow no memory" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let base_bytes = sang.core.render_api.GpuHost.live_bytes()
+        let pb0 = measure_pb(0u64)
+        let pb1 = measure_pb(1u64)
+        assert pb0 > pb1
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        reg.quality_max = 1u64
+        reg.quality_margin = 4096u64
+        // The budget fits one zone at reduced quality only.
+        let core = sang.core.resources.residency_new(100000000u64, pb1, 0u64)
+        let id1 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, pb0, pb0, pb0)
+        let id2 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 2u64, pb0, pb0, pb0)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let levels: Vec<u64> = []
+        let g1 = 0u64
+        while g1 < 100000u64 {
+            let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+            if sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE { break }
+            g1 += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE
+        assert reg.entries[0u64].base_level == 1u64
+        let peak_vram = core.vram_used
+        let base_even = round_sig(reg, core)
+        let base_odd = round_sig(reg, core)
+        let k = 0u64
+        while k < 100u64 {
+            let target = if k % 2u64 == 0u64 { 2u64 } else { 1u64 }
+            let other = if k % 2u64 == 0u64 { id1 } else { id2 }
+            let want = if k % 2u64 == 0u64 { id2 } else { id1 }
+            sang.core.resources.residency_set_zone(mut core, target)
+            let g4 = 0u64
+            while g4 < 100000u64 {
+                let _ = pump_level(mut reg, mut core, req, res, 1048576u64, mut levels)
+                assert core.ram_used <= 100000000u64
+                assert core.vram_used <= pb1
+                if core.vram_used > peak_vram { peak_vram = core.vram_used }
+                if sang.core.resources.resource_state(reg, want) == sang.render.RES_ACTIVE { break }
+                g4 += 1u64
+            }
+            assert sang.core.resources.resource_state(reg, want) == sang.render.RES_ACTIVE
+            assert sang.core.resources.resource_state(reg, other) == sang.render.RES_PENDING
+            if k == 0u64 { base_even = round_sig(reg, core) }
+            if k == 1u64 { base_odd = round_sig(reg, core) }
+            if k >= 2u64 {
+                let cur = round_sig(reg, core)
+                if k % 2u64 == 0u64 {
+                    assert round_sig_eq(cur, base_even)
+                } else {
+                    assert round_sig_eq(cur, base_odd)
+                }
+            }
+            k += 1u64
+        }
+        // Every load rode the reduced quality level.
+        let li = 0u64
+        while li < levels.len() {
+            assert levels[li] == 1u64
+            li += 1u64
+        }
+        assert levels.len() > 100u64
+        assert reg.entries[0u64].base_level == 1u64
+        assert reg.entries[1u64].base_level == 1u64
+        assert sang.core.resources.resource_count(reg) == 2u64
+        let b = sang.core.resources.resource_bytes(reg)
+        assert b.0 == b.1
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id1)
+        assert sang.core.resources.resource_release(mut reg, id2)
+        let _ = pump(mut reg, mut core, req, res, 1048576u64)
+        assert core.ram_used == 0u64
+        assert core.vram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        assert sang.core.render_api.GpuHost.live_bytes() == base_bytes
+        let msg = "residency quality 100 zone changes: switches=100 peak_vram="
+        std.text.push_u64(mut msg, peak_vram)
+        msg.push(" budget=")
+        std.text.push_u64(mut msg, pb1)
+        msg.push(" loads=")
+        std.text.push_u64(mut msg, levels.len())
+        msg.push(" final_vram=0 models=")
+        std.text.push_u64(mut msg, after.models)
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(msg)) ?? ()
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
