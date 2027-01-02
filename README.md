@@ -74,7 +74,11 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   an independent verifier that refuses a useless or lock-bypassing shortcut, a
   chase time limit computed from the measured route, and a no-jump variant that
   carries no shortcut; `proofs --missions N` plays every proposed mission
-  with the real bot and replays it bit for bit. Mission geometry is batched from
+  with the walk bot and replays it bit for bit; `proofs --controller N` plays every
+  seed with the real capsule controller (sang.move.controller) over three distinct
+  routes plus a chase replay of the no-jump route as a time-limit control, bit for
+  bit too.
+  Mission geometry is batched from
   the same boxes (`mission_geometry`, `mission_markers` in
   `sang.env.procgen_geometry`), with distinct colours for door, barriers and shortcut.
 - **Procedural terrain** (package `sang.env.procgen`,
@@ -380,7 +384,7 @@ env -u LD_LIBRARY_PATH ./out/tasks_probe --deterministic --json
 ./scripts/blood test --release tasks_probe --show-output
 ```
 
-Limits: callbacks cannot capture another closure in Blood 0.0.26, so per-ticket
+Limits: callbacks cannot capture another closure in Blood 0.0.30, so per-ticket
 work is written inline or calls a named helper; a `Tasks.Deterministic` test
 cannot run in `--release` (VM-fiber-only in the test runner), so the
 deterministic scheduler is checked with `tasks_probe --deterministic`; small
@@ -539,8 +543,11 @@ are real memory costs.
   have a detour around a route cell (54.6 per cent same length, 45.4 per cent a longer
   second itinerary). With the exact segment clearance of
   `sang.nav.grid`, 1000 of 1000 seeds are accepted. `proofs --district-map
-  <seed>` prints the map, the bot status and its positions. It does not measure jumping
-  variants or render budgets.
+  <seed>` prints the map, the bot status and its positions. It also measures the render
+  budget of every seed — the cost actually submitted, computed without a GPU by the same
+  builders the renderer uses — and rejects a seed over the limit with the `render_budget`
+  cause (value and limit in the JSON); jumping variants are measured by the missions gate,
+  not here.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
@@ -824,7 +831,7 @@ security limits. There is no AI panel and no ACP adapter in this slice.
 
 ## Prerequisites
 
-On both systems: **Blood** 0.0.26 (pre-alpha), **wgpu-native** 29.0.1.1, and
+On both systems: **Blood** 0.0.30 (pre-alpha), **wgpu-native** 29.0.1.1, and
 **Clang** 19 or later (C23, `#embed`) for the C sources.
 
 - **Linux x86-64**: Wayland or XCB, a **Vulkan** driver, and the development
@@ -847,7 +854,7 @@ dependency closure as workspace members in `workspace.blood`:
 
 ```
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     members: [
         "game",
         "vendor/sang/examples/minimal",
@@ -942,7 +949,7 @@ packages have their own tests (`./scripts/blood test --release street`,
 
 ## Status and limits
 
-SANG is **pre-alpha**, tracking the pre-alpha Blood language (0.0.26).
+SANG is **pre-alpha**, tracking the pre-alpha Blood language (0.0.30).
 Expect breaking changes between any two versions. No backward
 compatibility is guaranteed before 1.0.
 
@@ -998,7 +1005,7 @@ Known limits:
   clipped refraction, and environment-map fallback. The view is orthographic,
   one planar level is shared per frame, and disocclusion remains screen-space;
   see [the water API and limits](docs/api/water.md).
-- Deterministic parallel tasks (`sang.core.tasks`) are limited to bounded CPU passes over explicit `(lo, len)` chunks: worker budgets cap at 64, `par_map` and `parallel_chunks_into` use `Tasks.width()` rather than an explicit budget, the package allocates only bounded result buffers (or none with a caller buffer), small inputs can be slower than sequential, and chunked float reductions are ordered by ticket (bit-identical to `reduce_seq`, not a naive left fold). A Blood 0.0.26 parallel callback cannot capture another closure, so `par_reduce` takes a per-ticket callback and an ordered combine; `Tasks.Deterministic` cannot run in a `--release` test (use `tasks_probe --deterministic`).
+- Deterministic parallel tasks (`sang.core.tasks`) are limited to bounded CPU passes over explicit `(lo, len)` chunks: worker budgets cap at 64, `par_map` and `parallel_chunks_into` use `Tasks.width()` rather than an explicit budget, the package allocates only bounded result buffers (or none with a caller buffer), small inputs can be slower than sequential, and chunked float reductions are ordered by ticket (bit-identical to `reduce_seq`, not a naive left fold). A Blood 0.0.30 parallel callback cannot capture another closure, so `par_reduce` takes a per-ticket callback and an ordered combine; `Tasks.Deterministic` cannot run in a `--release` test (use `tasks_probe --deterministic`).
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
 - The movement controller is kinematic and capsule-only (solid boxes and one bilinear height field). Moving bodies are AABB boxes rebuilt each step by the caller, so rotated crates are approximated by their bounds; there are no trimesh obstacles, no non-vertical gravity, and a jump drops the platform's velocity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.

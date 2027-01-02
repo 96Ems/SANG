@@ -5,7 +5,7 @@ simulation, clock, camera and rendering packages.
 
 ## Prerequisites
 
-- **Blood** 0.0.26 — see [blood-lang.org](https://blood-lang.org)
+- **Blood** 0.0.30 — see [blood-lang.org](https://blood-lang.org)
 - **Clang** 19 or later (C23, `#embed`) for FFI C sources
 - **Vulkan** driver and **wgpu-native** 29.0.1.1 — the runtime library
   (`libwgpu_native.so` / `wgpu_native.dll`) must sit next to the executables that
@@ -18,7 +18,7 @@ Verify your Blood installation:
 
 ```sh
 blood --version
-# expected: 0.0.26
+# expected: 0.0.30
 ```
 
 ## Step 1: Lay out the project
@@ -72,7 +72,7 @@ their tests):
 
 ```blood
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     members: [
         "game",
         "vendor/sang/examples/minimal",

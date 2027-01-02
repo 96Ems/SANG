@@ -114,7 +114,8 @@ the `@export("sang_gpu_frame")` hook in `sang/scene/render/gpu_hook.blood`
 pipeline, HDR, water, shadows, post, textures, cameras (`Camera`,
 `OrthoCamera`, `OrbitCamera`), `ModelTransform`, WGSL shaders, the synchronous
 resource loader (`resource_load_one` / `resource_load_sync`, `RES_*`), the CPU
-triangle batcher (`ProcBatch`, `proc_batch_*`), `glb_gpu.blood`,
+triangle batcher (`ProcBatch`, `proc_batch_*`, including `proc_batch_cost`, the render
+cost of a batch computed without a GPU), `glb_gpu.blood`,
 `glb_render.blood`, `mesh.blood` and `mouse_host.blood` (host mouse adapters
 and orthographic picking); it depends on `sang.core.base`, `sang.core.input`,
 `sang.core.render_api`, assets, math and `ui`; no dependency on
@@ -904,7 +905,7 @@ into a fresh directory. Start `sang-mcp --root out/street-mcp` and use
 `scene.scene` as the tool path. The source scene contains `..` asset segments;
 changing the server root does not make them valid.
 
-Blood 0.0.26 cannot create symbolic links on Windows (`std.os.symlink` fails
+Blood 0.0.30 cannot create symbolic links on Windows (`std.os.symlink` fails
 `ENOSYS`), so `blood test --release sang_mcp --skip-tag symlink` runs only the
 portable subset on Windows: report the two excluded tests separately. The
 Windows CI job creates the link fixture with PowerShell and sets
@@ -1252,7 +1253,7 @@ assert sum.to_bits() == seq.to_bits()
   partials sequentially in ticket order, bit-identical to `reduce_seq` for
   every worker count/repeat (ordered f32 sum, u64 hash). A chunked float sum
   is ordered by ticket, not a naive left fold.
-- Captures: Blood 0.0.26 rejects a parallel callback that captures another
+- Captures: Blood 0.0.30 rejects a parallel callback that captures another
   closure (`worker_violation`), so callbacks are forwarded straight to
   `std.tasks`. Write per-ticket work inline or call a named helper taking
   plain data; `par_reduce` takes a per-ticket partial callback + `combine`,
