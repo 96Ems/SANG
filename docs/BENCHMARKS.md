@@ -397,8 +397,56 @@ Measured refusals (under the 5 % of frame time rule, so not implemented):
   saving is already counted in the LOD bound above.
 
 The LOD bound justifies the selection core in `sang.render` (lod.blood);
-the per-instance submission integration is planned. The occlusion bound was
+the per-instance submission integration is measured in the next section. The occlusion bound was
 measured with an offline CPU z-buffer over projected bounding boxes, which
 over-estimates the gain (occluder boxes are larger than the real geometry);
 a delivered occlusion culler must prove that zero visible object is removed.
+
+## LOD submission integration, measured (point 18, follow-up)
+
+The screen-size LOD integration (the `lod` property on scene model blocks,
+`--lod` on `examples/static_dense`, option off by default) was measured on the
+same generated 5018-instance scene at 1920x1080 with the same method as above
+(6 alternated A B B A pairs per series, hot-pass p50 medians, load logged
+before and after). Three series, A = option off, B = option on:
+
+- c1: LOD levels declared on the 40 model blocks, shadows on.
+- c2: same scene, shadows off.
+- c3: every model block declares `[[0.01, ""]]`, so no level ever triggers;
+  this isolates the cost of the per-instance choice itself.
+
+| Metric | c1 gap | c1 A spread | c2 gap | c2 A spread | c3 gap | c3 A spread |
+|---|---|---|---|---|---|---|
+| draws | +0.0 % | 0.0 % | -29.6 % | 0.0 % | +0.0 % | 0.0 % |
+| triangles | -74.2 % | 0.0 % | -81.6 % | 0.0 % | +0.0 % | 0.0 % |
+| CPU frame p50 | -40.2 % | 6.5 % | -41.7 % | 8.6 % | +0.8 % | 7.2 % |
+| GPU frame p50 | -40.7 % | 0.4 % | -39.3 % | 4.3 % | -0.0 % | 0.5 % |
+| CPU decor submission p50 | -28.5 % | 13.2 % | -57.7 % | 16.3 % | +11.9 % | 13.9 % |
+
+gap = B median vs A median; A spread = max-min of the A arm over its 6 runs
+(the noise floor). A series stands when its gap exceeds its A spread.
+
+- Real gain in the dense scene: about -40 % on GPU and CPU frame p50, with
+  triangles down 74-82 %; every c1/c2 gap exceeds its A spread. With shadows
+  off, 16 model batches empty out completely (54 -> 38 draws). With shadows
+  on the draw count is unchanged: the skip rule never removes a shadow caster
+  inside the shadow volume, an emissive instance, or a light-attached one
+  (`scene_lod_skip_ok`), so those batches stay submitted; the triangle saving
+  comes from the instances outside the shadow volume.
+- Cost of the choice itself (c3, 5018 instances, byte-identical image): the
+  GPU frame median is identical to four decimals (7.5559 ms in both arms) and
+  the CPU gaps (+0.8 % frame, +11.9 % decor) stay inside the A spread
+  (7.2 %, 13.9 %). The per-instance choice for 5000 instances is therefore
+  below this machine's noise floor, under about 0.1 ms per frame.
+- Image identity: with the option off, the capture of the scene that declares
+  LOD levels is byte-identical (SHA-256) to the same scene without the
+  declarations and to the pre-integration reference capture; with the option
+  on and no level triggering (c3), the capture is byte-identical too.
+- Captures at the thresholds were opened and inspected. Default camera: 4.2 %
+  of pixels change (87069 px); buildings flatten to their declared
+  substitutes, small props reduce to their low models or disappear, and the
+  layout, lit windows and shadows stay coherent. Zoomed out (half_height
+  44 m): 1.0 % of pixels change (21144 px), same coherent simplification.
+  Zoomed in (half_height 11 m): 38 px change (0.002 %), full detail preserved
+  where no threshold is crossed.
 
