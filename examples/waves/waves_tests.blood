@@ -1,0 +1,157 @@
+/// Tests of the waves example (waves.blood): victory, defeat, restart with
+/// persistent ids, deterministic replay, first divergence, minimization of
+/// a losing replay, and the clone/restore pattern.
+namespace waves
+
+/// The scripted winning sequence, one word per tick.
+priv fn win_words() -> Vec<u32> {
+    let w: Vec<u32> = []
+    w.push(WAVES_WORD_FIRE)
+    w.push(WAVES_WORD_FIRE)
+    w.push(WAVES_WORD_WAIT)
+    w.push(WAVES_WORD_WAIT)
+    w.push(WAVES_WORD_WAIT)
+    w.push(WAVES_WORD_FIRE)
+    w.push(WAVES_WORD_FIRE)
+    w.push(WAVES_WORD_FIRE)
+    w.push(WAVES_WORD_WAIT)
+    w.push(WAVES_WORD_WAIT)
+    w.push(WAVES_WORD_WAIT)
+    w.push(WAVES_WORD_FIRE)
+    w.push(WAVES_WORD_FIRE)
+    w.push(WAVES_WORD_FIRE)
+    w.push(WAVES_WORD_FIRE)
+    w.push(WAVES_WORD_FIRE)
+    w
+}
+
+priv fn wait_words(n: u64) -> Vec<u32> {
+    let w: Vec<u32> = []
+    let i = 0u64
+    while i < n {
+        w.push(WAVES_WORD_WAIT)
+        i += 1u64
+    }
+    w
+}
+
+priv fn waves_tail(log: sang.proofs.ReplayLog, from: u64) -> sang.proofs.ReplayLog {
+    let out = sang.proofs.replay_new(log.seed)
+    let i = from
+    while i < sang.proofs.replay_len(log) {
+        sang.proofs.replay_push(mut out, sang.proofs.replay_input(log, i) ?? 0u32)
+        i += 1u64
+    }
+    out
+}
+
+/// Continues a cloned mid-run state with more words: the save/restore
+/// pattern. The chain restarts at the log seed, so only comparisons between
+/// two continuations of the same clone are meaningful.
+priv fn waves_continue(move s: WavesState, log: sang.proofs.ReplayLog) -> (WavesState, Vec<u64>) {
+    let fingerprints: Vec<u64> = []
+    let chain = sang.proofs.proof_chain_new(log.seed)
+    let i = 0u64
+    while i < sang.proofs.replay_len(log) {
+        let word = sang.proofs.replay_input(log, i) ?? 0u32
+        let cmd = waves_map(word)
+        s = waves_step(move s, move cmd)
+        fingerprints.push(sang.proofs.proof_chain_step(mut chain, waves_hash(s)))
+        i += 1u64
+    }
+    (s, fingerprints)
+}
+
+priv fn waves_still_defeat(log: sang.proofs.ReplayLog) -> bool fails { sang.game.PrefabError } {
+    let (state, _) = waves_play(log)?
+    waves_status(state) == .Defeat
+}
+
+test "waves: the brute variant resolves from the grunt base model" {
+    let prefs = waves_prefabs()
+    let grunt = waves_kind_model(prefs, "grunt")?
+    assert grunt.health == 1u64 && grunt.move_every == 2u64 && grunt.damage == 1u64
+    let brute = waves_kind_variant(prefs, "brute")?
+    assert brute.health == 3u64 && brute.move_every == 3u64 && brute.damage == 2u64
+}
+
+test "waves: the scripted win sequence reaches victory" {
+    let (state, fingerprints) = waves_play(waves_log(win_words().view_of()))?
+    assert waves_status(state) == .Victory
+    assert state.wave == WAVES_COUNT
+    assert state.base_health == WAVES_BASE_HEALTH
+    assert state.enemies.len() == 0u64
+    assert sang.game.objectives_all_done(state.objectives)
+    assert sang.game.objective_next(state.objectives) is .None
+    assert fingerprints.len() == 16u64
+}
+
+test "waves: waiting loses" {
+    let (state, _) = waves_play(waves_log(wait_words(20u64).view_of()))?
+    assert waves_status(state) == .Defeat
+    assert state.base_health == 0u64
+    assert (sang.game.objective_status(state.objectives, state.obj_defend) ?? .Pending) == .Failed
+}
+
+test "waves: restart begins a fresh run and never reuses an id" {
+    let words: Vec<u32> = []
+    words.push(WAVES_WORD_FIRE)
+    words.push(WAVES_WORD_FIRE)
+    words.push(WAVES_WORD_RESTART)
+    words.push(WAVES_WORD_FIRE)
+    words.push(WAVES_WORD_FIRE)
+    let (state, _) = waves_play(waves_log(words.view_of()))?
+    assert waves_status(state) == .Playing
+    assert state.tick == 2u64
+    assert state.wave == 1u64
+    assert state.base_health == WAVES_BASE_HEALTH
+    // 6 construction ids + 2 wave-1 enemies, then the restart re-issues
+    // 6 construction ids + 2 enemies from the same book: next is 17, and no
+    // id below it was ever issued twice.
+    assert sang.game.id_book_next(state.book) == 17u64
+}
+
+test "waves: the replay is deterministic and a flipped word diverges at its tick" {
+    let log = waves_log(win_words().view_of())
+    let (s1, f1) = waves_play(log)?
+    let (s2, f2) = waves_play(log)?
+    assert sang.proofs.proof_first_divergence(f1.view_of(), f2.view_of()) is .None
+    assert waves_hash(s1) == waves_hash(s2)
+    let flipped_words = win_words()
+    flipped_words[5u64] = WAVES_WORD_WAIT
+    let (s3, f3) = waves_play(waves_log(flipped_words.view_of()))?
+    let div = sang.proofs.proof_first_divergence(f1.view_of(), f3.view_of())
+    assert div is .Some
+    assert (div ?? 0u64) == 5u64
+    assert waves_hash(s1) != waves_hash(s3)
+}
+
+test "waves: a losing replay minimizes to a shorter defeat" {
+    let log = waves_log(wait_words(20u64).view_of())
+    assert (waves_still_defeat(log)?)
+    let session = sang.proofs.minimize_begin(move log, WAVES_WORD_WAIT)
+    while !sang.proofs.minimize_done(session) {
+        let cand = sang.proofs.minimize_candidate(session)
+        let c = cand ?? sang.proofs.replay_new(0u64)
+        let still = waves_still_defeat(c)?
+        sang.proofs.minimize_feedback(mut session, still)
+    }
+    let short = sang.proofs.minimize_result(move session)
+    assert (waves_still_defeat(short)?)
+    assert sang.proofs.replay_len(short) < 20u64
+    assert sang.proofs.replay_len(short) > 0u64
+}
+
+test "waves: a cloned mid-run state continues identically (save/restore)" {
+    let log = waves_log(win_words().view_of())
+    let half = sang.proofs.replay_prefix(log, 8u64)
+    let (s1, _) = waves_play(half)?
+    let snapshot = s1.clone()
+    let tail = waves_tail(log, 8u64)
+    let (sa, fa) = waves_continue(move s1, tail)
+    let (sb, fb) = waves_continue(move snapshot, waves_tail(log, 8u64))
+    assert sang.proofs.proof_first_divergence(fa.view_of(), fb.view_of()) is .None
+    assert waves_status(sa) == .Victory
+    assert waves_status(sb) == .Victory
+    assert waves_hash(sa) == waves_hash(sb)
+}
