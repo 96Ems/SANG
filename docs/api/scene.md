@@ -135,14 +135,22 @@ Functions:
   `scene_world_default()`.
 - `SceneRuntimePlan { ambient, world, models, cameras, instances, lights,
   halos, markers, colliders, waters, basins, materials, ground, shapes }`.
-- `SceneModelResource { alias, path, resource_id }` and
-  `SceneLoadedModels { aliases, paths, model_ids, tex_ids, fingerprint }`.
+- `SceneModelResource { alias, path, resource_id }`, `SceneModelFile
+  { alias, path, lod }` with `SceneLodLevel { below_px, path }` (one declared
+  screen-size LOD level; empty path = draw-nothing level), and
+  `SceneLoadedModels { aliases, paths, model_ids, tex_ids, fingerprint,
+  heights, bounds_lo, bounds_hi, emissive, casts_shadow, lod_below, lod_ids }`.
   `SceneStaticPrepared` lives in `sang.scene.render` (below): it owns its plan.
 - `scene_plan(scene)` — resolve groups, prefab instances (with named
   overrides) and `row` rules into world-space plans.
 - `scene_resolve_path(base_dir, rel)` and `scene_models_files(scene,
   base_dir)` — relative model paths.
 - `scene_loaded_model_id(loaded, alias)` — GPU model id for a loaded alias.
+- `scene_loaded_model_index(loaded, alias)` — index of a loaded alias in the
+  loaded arrays.
+- `scene_model_lod_levels(block)` — LOD levels declared by the lod property
+  of a model block (list of [below_px, path] pairs; malformed entries are
+  skipped here, sang.scene.check reports them with typed errors).
 - `scene_loaded_fingerprint(model_ids)` — FNV-1a content fingerprint of the GPU
   model ids; changes when a set is freed and reloaded, so a stale
   `SceneStaticPrepared` is refused at submission.

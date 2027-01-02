@@ -29,9 +29,24 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   and `lod_select`. The level choice is driven by the projected height on
   screen with hysteresis; under an orthographic camera (isometric games) the
   projected size does not depend on the distance, only on the world size and
-  the zoom. Selection core with portable tests only for now: the per-instance
-  submission integration (option off by default, byte-identical image when
-  off) is the planned next step. Refs #3 point 18.
+  the zoom. Refs #3 point 18.
+- Screen-size LOD submission integration (sang.scene.render,
+  scene_render_glue.blood): model blocks declare levels with the lod property
+  (list of [below_px, path] pairs, thresholds strictly decreasing, empty path
+  = draw-nothing level), validated by sang.scene.check (rules lod_schema,
+  lod_thresholds, lod_missing, lod_invalid, lod_skeleton).
+  scene_submit_static_lod and scene_render_submit_decor_lod choose the level
+  per instance from its projected height before submission, so the shadow pass
+  and the color pass draw the same level (the choice precedes GpuGraph.gather).
+  The caller owns the per-instance hysteresis state (scene_lod_fresh_state,
+  sentinel SCENE_LOD_FRESH = immediate choice on camera cut), chooses with
+  scene_lod_choose, applies the draw-nothing skip rule with scene_lod_skip_ok (flags struct SceneLodSkipFlags)
+  (skip only when no shadow is cast, no emissive material and no attached
+  light) and the coarsest-drawn fallback with scene_lod_level_model.
+  gpu_model_casts_shadow snapshots the no-shadow flag for the skip rule, and
+  SyncLoad carries bounds_rest and has_emissive for the projected height and
+  the emissive test. Option off by default: without the lod submission path
+  the image is byte-identical. Refs #3 point 18.
 - V1.I additions: `glb_gpu.blood` (`glb_upload_material_textures` GPU upload
   adapter over `GpuHost`), `glb_render.blood` (GLB triangle submission,
   software rasterizer `rasterize_triangles_rgb`, `render_rigged_scene_png`,
