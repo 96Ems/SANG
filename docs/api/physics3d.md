@@ -334,6 +334,38 @@ anchor), axis alignment at velocity level only, and joint types other than
 hinges. The formulas were derived in `joint.blood`, not checked line by line
 against Box2D or Jolt.
 
+## Ball joints — `joint.blood`
+
+`World.add_ball(def: BallDef) -> JointId fails { PhysicsError }` joins two
+bodies (at least one dynamic) at a world anchor taken at creation. The anchor
+is kept coincident (3 linear rows); all three rotations stay free. There is no
+axis, no angle limit and no motor. Contacts between the two bodies are off
+unless `collide_connected: true`. Invalid input fails with
+`PhysicsError.InvalidInput`: same body twice, no dynamic body, non-finite
+anchor.
+
+- `World.joint_angle(id)` returns `.None` for a ball joint (a ball has no
+  single angle).
+- `World.joint_anchor_error(id)`, `World.joint_count()` and
+  `World.remove_joint(id)` work as for hinges.
+- A body still referenced by a ball cannot be removed: `remove_body` fails
+  with `PhysicsError.JointAttached`. Remove the ball first.
+- Solver: the same sub-step as hinges, but a ball runs only the point row
+  (anchor coincidence); the axis, motor and limit rows are skipped. The
+  position projection is shared with hinges.
+- Sleep and cost: same rules as hinges (a sleeping body linked to an awake one
+  wakes up; with no joint in the world every joint function returns at once).
+- Known limits: no cone limit (the relative orientation is unconstrained), no
+  motor, no angle readout. Slider and weld joints are not implemented.
+- Validated by `sang_physics/joint_tests.blood`: spherical pendulum period
+  (within 2 %), energy (not above +1 %), anchor drift (under 1 mm over 10000
+  steps), a five-body chain that stays connected and falls asleep, very
+  different masses (100 kg vs 0.01 kg), removal rules, invalid definitions,
+  collide filter and determinism (same scenario, same checksum).
+- Real user: `examples/physics/main.blood` `sign` command — a shop sign
+  suspended by a ball joint swings like a spherical pendulum with the anchor
+  error at ~0.
+
 ## Known gaps (later lots)
 
 - Convex vs trimesh uses sample points (`convex_mesh.blood`): a pair with no

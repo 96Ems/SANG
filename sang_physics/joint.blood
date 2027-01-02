@@ -1,7 +1,7 @@
 namespace sang_physics
 
 // ============================================================================
-// sang_physics::joint — hinge (revolute) joints between two bodies.
+// sang_physics::joint — hinge (revolute) and ball (spherical) joints between two bodies.
 //
 // A hinge keeps one anchor point coincident on both bodies (3 linear rows),
 // keeps the two hinge axes parallel (2 angular rows perpendicular to the
@@ -45,7 +45,8 @@ namespace sang_physics
 // randomness. Without any hinge, every function here is a no-op and the
 // solver runs exactly the arithmetic it ran before hinges existed.
 //
-// Known limits: hinges only (no ball, slider, weld or distance joints);
+// Known limits: hinges and balls only (no slider, weld or distance joints; no cone
+// limit on balls);
 // a body with a hinge is not swept by CCD (the linear CCD clamp can move
 // it off its anchor); collide_connected = false is checked by a linear scan
 // over the hinges for every broadphase pair (fine for tens of hinges).
@@ -60,6 +61,14 @@ priv const JT_POS_ITERS: u64 = 16u64
 priv const JT_POS_TOL: f32 = 1e-5f32
 // pi as f32: limits outside [-JT_PI, JT_PI] are refused (see World.add_hinge).
 priv const JT_PI: f32 = 3.1415927f32
+
+/// Kind of a joint: a hinge constrains the anchor point and one axis,
+/// a ball constrains only the anchor point (three linear rows).
+@derive(Copy, std.Eq)
+priv enum JointKind {
+    Hinge
+    Ball
+}
 
 /// Lower and upper bound of the relative hinge angle, in radians, measured
 /// from the pose at creation. Positive is a rotation about the axis. Both
@@ -92,6 +101,18 @@ pub struct HingeDef {
     pub collide_connected: bool = false
 }
 
+/// Definition of a ball (spherical) joint. anchor (world point) is taken at
+/// creation. At least one of the two bodies must be dynamic. Contacts between
+/// the two bodies are off unless collide_connected is set. A ball keeps one
+/// anchor point coincident on both bodies and leaves all three rotations
+/// free; it has no axis, no angle limits and no motor.
+pub struct BallDef {
+    pub a: BodyId
+    pub b: BodyId
+    pub anchor: math.Vec3
+    pub collide_connected: bool = false
+}
+
 /// Runtime state of a hinge. Anchors, axes and reference directions are
 /// stored in the local frame of each body, so the constraint follows the
 /// bodies. The imp_* fields are the limit and motor impulses accumulated in
@@ -99,6 +120,7 @@ pub struct HingeDef {
 /// iterations): imp_lo and imp_hi (limit rows, >= 0), imp_motor (signed,
 /// capped at max_torque * h).
 priv struct Joint {
+    pub kind: JointKind
     pub a: BodyId
     pub b: BodyId
     pub anchor_a: math.Vec3
@@ -165,6 +187,7 @@ pub fn World.add_hinge(mut w: World, def: HingeDef) -> JointId fails { PhysicsEr
     let perp = arm.sub(axis.scale(arm.dot(axis)))
     let t = if perp.length_sq() > 1e-12f32 { perp.normalize_or_zero() } else { sp_tangent_basis(axis).0 }
     let joint = Joint {
+        kind: .Hinge,
         a: def.a,
         b: def.b,
         anchor_a: qa.conjugate().mul_vec3(def.anchor.sub(ba.position)),
@@ -187,7 +210,45 @@ pub fn World.add_hinge(mut w: World, def: HingeDef) -> JointId fails { PhysicsEr
     JointId { slot: slot, gen: w.joints.slots[slot.to_u64()].gen }
 }
 
-/// Removes a hinge. Fails with PhysicsError.StaleId on a stale identifier.
+/// Adds a ball (spherical) joint between two bodies. Fails with
+/// PhysicsError.InvalidInput (same body twice, no dynamic body, non-finite
+/// anchor), StaleId (unknown body) or CapacityFull (more joints than the
+/// world's max_bodies).
+pub fn World.add_ball(mut w: World, def: BallDef) -> JointId fails { PhysicsError } {
+    if !def.anchor.is_finite() { fail .InvalidInput }
+    if def.a.slot == def.b.slot && def.a.gen == def.b.gen { fail .InvalidInput }
+    let ba_opt = body_of(w, def.a)
+    let .Some(ba) = ba_opt else { fail .StaleId }
+    let bb_opt = body_of(w, def.b)
+    let .Some(bb) = bb_opt else { fail .StaleId }
+    if ba.kind != BodyKind.Dynamic && bb.kind != BodyKind.Dynamic { fail .InvalidInput }
+    let qa = ba.rotation.normalize_or_identity()
+    let qb = bb.rotation.normalize_or_identity()
+    let joint = Joint {
+        kind: .Ball,
+        a: def.a,
+        b: def.b,
+        anchor_a: qa.conjugate().mul_vec3(def.anchor.sub(ba.position)),
+        anchor_b: qb.conjugate().mul_vec3(def.anchor.sub(bb.position)),
+        axis_a: math.Vec3.ZERO,
+        axis_b: math.Vec3.ZERO,
+        ref_a: math.Vec3.ZERO,
+        ref_b: math.Vec3.ZERO,
+        limits: .None,
+        motor: .None,
+        collide_connected: def.collide_connected,
+        imp_lo: 0.0f32,
+        imp_hi: 0.0f32,
+        imp_motor: 0.0f32,
+        ang_last: 0.0f32,
+        ang_unwrapped: 0.0f32,
+    }
+    let slot_opt = w.joints.insert(joint)
+    let .Some(slot) = slot_opt else { fail .CapacityFull }
+    JointId { slot: slot, gen: w.joints.slots[slot.to_u64()].gen }
+}
+
+/// Removes a joint (hinge or ball). Fails with PhysicsError.StaleId on a stale identifier.
 /// A body still referenced by a hinge cannot be removed (JointAttached):
 /// remove the hinge first.
 pub fn World.remove_joint(mut w: World, id: JointId) fails { PhysicsError } {
@@ -195,7 +256,7 @@ pub fn World.remove_joint(mut w: World, id: JointId) fails { PhysicsError } {
     let _ = w.joints.remove(id.slot)
 }
 
-/// Distance between the two anchor points of a hinge at the current poses
+/// Distance between the two anchor points of a joint at the current poses
 /// (metres): the position error the hinge leaves. Near zero when the hinge
 /// holds; a chain that has come apart shows a large value. .None on a stale
 /// identifier.
@@ -210,11 +271,12 @@ pub fn World.joint_anchor_error(w: World, id: JointId) -> Option<f32> {
     .Some(jt_geom(j, ba, bb).err.length())
 }
 
-/// Number of live hinges.
+/// Number of live joints (hinges and balls).
 pub fn World.joint_count(w: World) -> u64 { w.joints.len() }
 
 /// Relative angle of a hinge (radians), measured from its pose at creation
-/// and positive about the axis, or .None on a stale identifier.
+/// and positive about the axis. .None on a stale identifier or on a ball
+/// joint (a ball has no single angle).
 pub fn World.joint_angle(w: World, id: JointId) -> Option<f32> {
     if !w.joints.valid(id.slot, id.gen) { return .None }
     let s_opt = w.joints.slots[id.slot.to_u64()].value
@@ -223,6 +285,7 @@ pub fn World.joint_angle(w: World, id: JointId) -> Option<f32> {
     let .Some(ba) = ba_opt else { return .None }
     let bb_opt = body_of(w, j.b)
     let .Some(bb) = bb_opt else { return .None }
+    if j.kind == .Ball { return .None }
     .Some(jt_angle(j, ba, bb))
 }
 
@@ -454,6 +517,7 @@ priv fn jt_solve(mut w: World, h: f32) fails { PhysicsError } {
 priv fn jt_unwrap(mut w: World, i: u64) fails { PhysicsError } {
     let s_opt = w.joints.slots[i].value.clone()
     let .Some(j) = s_opt else { return }
+    if j.kind == .Ball { return }
     let (ba, bb) = jt_bodies(w, j)?
     let now = jt_angle(j, ba, bb)
     let d = now - j.ang_last
@@ -473,6 +537,10 @@ priv fn jt_solve_one(mut w: World, i: u64, h: f32) fails { PhysicsError } {
     let g = jt_geom(j, ba, bb)
     let kinv = jt_point_inverse(g)
     let _ = jt_point(mut w, j, g, kinv, h)?
+    if j.kind == .Ball {
+        // A ball has only the point row: all three rotations stay free.
+        return
+    }
     let _ = jt_axis(mut w, j, g, kinv, h)?
     // Motor before limits: the limit rows are solved last in each iteration, so
     // a bound is never left violated by the motor's impulse.
