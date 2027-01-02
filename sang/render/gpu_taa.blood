@@ -8,8 +8,10 @@ namespace sang.render
 // rendered frame is byte-identical to a run without TAA and the live-byte
 // counter is unchanged. gpu_taa_set_enabled(true) allocates lazily, on the
 // next rendered frame: the motion-vector target (RG16F) and the two history
-// targets (RGBA16F) in GPU_SCOPE_TAA, and the motion pass machinery
-// (pipelines, previous-frame buffers) in GPU_SCOPE_TAA_MOTION.
+// targets (RGBA16F) in the targets scope and the motion pass machinery
+// (pipelines, previous-frame buffers) in the motion scope; the two scopes
+// derive from the capacity tail (gpu_graph.blood). The resolve machinery
+// created mid-frame lands in whatever scope is current then.
 //
 // The motion pass draws the frame geometry into the RG16F target, depth
 // tested (less-equal, no write) against the frame depth, and writes previous
@@ -24,9 +26,9 @@ namespace sang.render
 // targets, gpu_reset returns to the default off state, and a device change
 // forgets the handles so the next frame recreates them.
 //
-// The resolve pass that reads these targets lands in C3. Until then an
-// enabled option allocates (C2a), writes motion vectors (C2b) and jitters
-// the rasterization (C2c).
+// The resolve pass blends the jittered current frame with the reprojected
+// history (gpu_wgsl_taa_resolve.blood) and copies the result back over the
+// HDR color target.
 // ============================================================================
 
 // Host arrays: option state (u32 words) and previous/current frame data
@@ -40,9 +42,6 @@ const GPU_A_TAA_PREV_FP: u32 = 50
 const GPU_A_TAA_CURR_PAL: u32 = 51
 const GPU_A_TAA_PREV_PAL: u32 = 52
 const GPU_A_TAA_CURR_VP: u32 = 53
-// Scopes: reopening one releases its whole group.
-const GPU_SCOPE_TAA: u32 = 48
-const GPU_SCOPE_TAA_MOTION: u32 = 49
 // Word indices in GPU_A_TAA.
 const TAA_W_ENABLED: u64 = 0u64
 const TAA_W_IMAGE: u64 = 1u64
@@ -107,7 +106,7 @@ priv fn gpu_put_taa_words(w: Vec<u32>) needs { sang.core.render_api.GpuHost } {
     let _ = sang.core.render_api.GpuHost.set_u32(GPU_A_TAA, 4, w.view_of())
 }
 
-/// Zeroes the target words (scope GPU_SCOPE_TAA) and bumps the version: the
+/// Zeroes the target words (targets scope) and bumps the version: the
 /// handles are dead (their scope was reopened or the device went away).
 priv fn gpu_taa_zero_targets(mut w: Vec<u32>) {
     w[TAA_W_MOTION_TEX] = 0u32
@@ -122,7 +121,7 @@ priv fn gpu_taa_zero_targets(mut w: Vec<u32>) {
     w[TAA_W_VERSION] = w[TAA_W_VERSION] + 1u32
 }
 
-/// Zeroes the motion machinery words (scope GPU_SCOPE_TAA_MOTION).
+/// Zeroes the motion machinery words (motion scope).
 priv fn gpu_taa_zero_motion(mut w: Vec<u32>) {
     w[TAA_W_TAA_GROUP] = 0u32
     w[TAA_W_UNIFORM] = 0u32
@@ -137,11 +136,13 @@ priv fn gpu_taa_zero_motion(mut w: Vec<u32>) {
     w[TAA_W_VERSION] = w[TAA_W_VERSION] + 1u32
 }
 
-/// Releases every TAA GPU object (both scopes) and forgets the handles. The
-/// option flag and the rendered-image counter survive; the history does not.
+/// Releases every TAA GPU object (the two scopes) and forgets the handles.
+/// The option flag and the rendered-image counter survive; the history does
+/// not. The engine frees the retired objects when the next command stream has
+/// executed (release_retired in gpu_rhi.c).
 priv fn gpu_taa_release() needs { sang.core.render_api.GpuHost } {
-    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA)
-    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA_MOTION)
+    sang.core.render_api.GpuHost.scope(gpu_taa_targets_scope())
+    sang.core.render_api.GpuHost.scope(gpu_taa_motion_scope())
     let w = gpu_taa_words()
     gpu_taa_zero_targets(mut w)
     gpu_taa_zero_motion(mut w)
@@ -162,7 +163,7 @@ fn GpuGraph.need_taa(g: GpuGraph) needs { sang.core.render_api.GpuHost } fails {
     if w[TAA_W_STATE] != TAA_STATE_ACTIVE { return }
     if w[TAA_W_MOTION_VIEW] != 0u32 && w[TAA_W_WIDTH] == g.width && w[TAA_W_HEIGHT] == g.height { return }
     let code = GPU_ERR_GPU_INIT
-    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA)
+    sang.core.render_api.GpuHost.scope(gpu_taa_targets_scope())
     // The scope released the previous objects: forget their handles first,
     // so a failed creation leaves nothing stale behind.
     gpu_taa_zero_targets(mut w)
@@ -193,7 +194,7 @@ priv fn GpuGraph.need_taa_motion(mut g: GpuGraph, merged: bool, models: bool, in
     let capacity = w[TAA_W_CAPACITY].to_u64()
     if w[TAA_W_TAA_GROUP] != 0u32 && capacity >= std.num.max(instances, 1u64) && (!merged || w[TAA_W_PIPE_MERGED] != 0u32) && (!models || w[TAA_W_PIPE_MODEL] != 0u32) { return }
     let code = GPU_ERR_GPU_INIT
-    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA_MOTION)
+    sang.core.render_api.GpuHost.scope(gpu_taa_motion_scope())
     gpu_taa_zero_motion(mut w)
     gpu_put_taa_words(w)
     let read = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_VERTEX
