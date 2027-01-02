@@ -464,34 +464,235 @@ fn pf_run(json: bool, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     pf_finish(json, lines, code)
 }
 
-fn pf_courier(moves: [str]) -> (str, u64, bool, f32, f32) {
-    let world = pf_world(false)
-    let x = SPAWN_X
-    let z = SPAWN_Z
-    let parcel = false
-    let turn = 0u64
-    for action in moves {
+// --- Courier on sang.game ---------------------------------------------------
+// Zone triggers, events, objectives and rules replace the inline checks.
+// The legacy equivalence proof (courier_hash, captured vectors) lives in
+// proofs_tests.blood; the game chains courier_full_hash via replay_run_words.
+
+/// Courier event kinds (game-defined).
+priv const COURIER_EV_PARCEL_TAKEN: u32 = 1u32
+priv const COURIER_EV_DELIVERED: u32 = 2u32
+priv const COURIER_EV_TIMEOUT: u32 = 3u32
+
+/// Turn geometry; SPEED, RADIUS, SEED and the spawn/goal constants are
+/// file-level (top of file). Build constants are not folded, like the world.
+priv const COURIER_TURN_LIMIT: u64 = 12u64
+priv const COURIER_TICKS_PER_MOVE: u64 = 20u64
+
+/// The Courier run status. Invalid exists only at the command wrapper.
+@derive(Copy, Eq)
+priv enum CourierStatus {
+    Playing
+    Delivered
+    Timeout
+    Invalid
+}
+
+/// The Courier game state. speed varies per run and is folded; turn is
+/// derived (tick / COURIER_TICKS_PER_MOVE); parcel and status derive from
+/// the objectives. world is folded once at creation via its hash.
+priv struct CourierState {
+    world: sang.collision.CollisionWorld
+    world_hash: u64
+    speed: f32
+    rules: Vec<sang.game.GameRule>
+    x: f32
+    z: f32
+    tick: u64
+    book: sang.game.IdBook
+    events: sang.game.EventQueue
+    parcel_trigger: sang.game.ZoneTrigger
+    goal_trigger: sang.game.ZoneTrigger
+    objectives: sang.game.ObjectiveBook
+    player_id: u64
+    obj_fetch: u64
+    obj_deliver: u64
+}
+
+/// Builds the initial state: five ids, two objectives, two triggers, three
+/// rules; the parcel and goal ids live in their triggers.
+priv fn courier_state_new(world: sang.collision.CollisionWorld, speed: f32) -> CourierState fails { sang.game.IdError } {
+    let book = sang.game.id_book_new()
+    let player_id = sang.game.id_create(mut book)?
+    let parcel_id = sang.game.id_create(mut book)?
+    let goal_id = sang.game.id_create(mut book)?
+    let obj_fetch = sang.game.id_create(mut book)?
+    let obj_deliver = sang.game.id_create(mut book)?
+    let objectives = sang.game.objective_book_new()
+    let _ = sang.game.objective_add(mut objectives, obj_fetch)
+    let _ = sang.game.objective_add(mut objectives, obj_deliver)
+    let parcel_trigger = sang.game.trigger_new(parcel_id, sang.game.TriggerZone { cx: 3.0f32, cz: -1.0f32, hx: RADIUS, hz: RADIUS }, true, 0u64)
+    let goal_trigger = sang.game.trigger_new(goal_id, sang.game.TriggerZone { cx: GOAL_X, cz: GOAL_Z, hx: RADIUS, hz: RADIUS }, false, 0u64)
+    let rules: Vec<sang.game.GameRule> = []
+    rules.push(sang.game.GameRule { on_kind: COURIER_EV_PARCEL_TAKEN, objective: obj_fetch, status: .Done })
+    rules.push(sang.game.GameRule { on_kind: COURIER_EV_DELIVERED, objective: obj_deliver, status: .Done })
+    rules.push(sang.game.GameRule { on_kind: COURIER_EV_TIMEOUT, objective: obj_deliver, status: .Failed })
+    let world_hash = sang.collision.collision_world_hash(world)
+    CourierState {
+        world: world.clone(),
+        world_hash: world_hash,
+        speed: speed,
+        rules: rules,
+        x: SPAWN_X,
+        z: SPAWN_Z,
+        tick: 0u64,
+        book: book,
+        events: sang.game.event_queue_new(8u64),
+        parcel_trigger: parcel_trigger,
+        goal_trigger: goal_trigger,
+        objectives: objectives,
+        player_id: player_id,
+        obj_fetch: obj_fetch,
+        obj_deliver: obj_deliver,
+    }
+}
+
+/// Whether the courier holds the parcel, from the fetch objective.
+priv fn courier_parcel(s: CourierState) -> bool {
+    (sang.game.objective_status(s.objectives, s.obj_fetch) ?? .Pending) == .Done
+}
+
+/// The run status, from the deliver objective.
+priv fn courier_status(s: CourierState) -> CourierStatus {
+    let deliver = sang.game.objective_status(s.objectives, s.obj_deliver) ?? .Pending
+    if deliver == .Done {
+        return .Delivered
+    }
+    if deliver == .Failed {
+        return .Timeout
+    }
+    .Playing
+}
+
+priv fn courier_status_name(st: CourierStatus) -> str {
+    match st {
+        .Playing => "playing",
+        .Delivered => "delivered",
+        .Timeout => "timeout",
+        .Invalid => "invalid",
+    }
+}
+
+/// Emits one event and drains the queue through the rules.
+priv fn courier_emit(mut s: CourierState, kind: u32, target: u64) {
+    let ev = sang.game.GameEvent { kind: kind, source: s.player_id, target: target, value: 0u64 }
+    let _ = sang.game.event_push(mut s.events, ev)
+    sang.game.rules_drain(mut s.objectives, s.rules.view_of(), mut s.events)
+}
+
+/// One tick, matching the replay_run step contract: movement every tick; at
+/// each turn boundary triggers step and events go through the rules (parcel,
+/// delivery, turn limit). A finished run is frozen: longer logs replay.
+priv fn courier_step(move s: CourierState, move word: u32) -> CourierState {
+    if courier_status(s) != .Playing {
+        return s
+    }
+    let moved = sang.proofs.walk_apply_input(s.world, s.x, s.z, word, s.speed, RADIUS)
+    s.x = moved.0
+    s.z = moved.1
+    s.tick += 1u64
+    if s.tick % COURIER_TICKS_PER_MOVE == 0u64 {
+        let parcel_target = s.parcel_trigger.id
+        let goal_target = s.goal_trigger.id
+        let pe = sang.game.trigger_step(mut s.parcel_trigger, s.x, s.z)
+        if pe.fired {
+            courier_emit(mut s, COURIER_EV_PARCEL_TAKEN, parcel_target)
+        }
+        let ge = sang.game.trigger_step(mut s.goal_trigger, s.x, s.z)
+        if ge.fired && courier_parcel(s) {
+            courier_emit(mut s, COURIER_EV_DELIVERED, goal_target)
+        }
+        if s.tick / COURIER_TICKS_PER_MOVE == COURIER_TURN_LIMIT && courier_status(s) == .Playing {
+            courier_emit(mut s, COURIER_EV_TIMEOUT, sang.game.GAME_ID_NONE)
+        }
+    }
+    s
+}
+
+/// The complete state fingerprint: every field that influences the future,
+/// one per ProofHasher round, in fixed order. Build constants are not
+/// folded; the world is folded once at creation (collision_world_hash).
+priv fn courier_full_hash(s: CourierState) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_f32(mut h, s.speed)
+    sang.proofs.proof_hash_u64(mut h, s.world_hash)
+    sang.proofs.proof_hash_u64(mut h, sang.game.rules_hash(s.rules.view_of()))
+    sang.proofs.proof_hash_u64(mut h, s.player_id)
+    sang.proofs.proof_hash_u64(mut h, s.obj_fetch)
+    sang.proofs.proof_hash_u64(mut h, s.obj_deliver)
+    sang.proofs.proof_hash_f32(mut h, s.x)
+    sang.proofs.proof_hash_f32(mut h, s.z)
+    sang.proofs.proof_hash_u64(mut h, s.tick)
+    sang.proofs.proof_hash_u64(mut h, sang.game.id_book_hash(s.book))
+    sang.proofs.proof_hash_u64(mut h, sang.game.event_queue_hash(s.events))
+    sang.proofs.proof_hash_u64(mut h, sang.game.trigger_hash(s.parcel_trigger))
+    sang.proofs.proof_hash_u64(mut h, sang.game.trigger_hash(s.goal_trigger))
+    sang.proofs.proof_hash_u64(mut h, sang.game.objective_book_hash(s.objectives))
+    sang.proofs.proof_hasher_value(h)
+}
+
+/// The result of playing Courier commands: the log actually played, the
+/// chained fingerprints, the final state and the invalid-move flag.
+priv struct CourierRun {
+    log: sang.proofs.ReplayLog
+    fingerprints: Vec<u64>
+    state: CourierState
+    invalid: bool
+}
+
+/// Expands moves to tick words (COURIER_TICKS_PER_MOVE per move, stopping at
+/// the first invalid move) and plays the log once through replay_run_words.
+/// Log and fingerprints truncate at the final tick (a finished run is frozen,
+/// so this reproduces the probe words); invalid counts only while playing.
+priv fn courier_run(moves: [str], world: sang.collision.CollisionWorld, speed: f32) -> CourierRun fails { sang.game.IdError } {
+    let log = sang.proofs.replay_new(SEED)
+    let invalid = false
+    let i = 0u64
+    while i < moves.len() {
+        let action = moves[i]
         let word = match action {
-            "E" => sang.proofs.WALK_INPUT_E,
-            "W" => sang.proofs.WALK_INPUT_W,
             "N" => sang.proofs.WALK_INPUT_N,
             "S" => sang.proofs.WALK_INPUT_S,
-            _ => return ("invalid", turn, parcel, x, z),
+            "E" => sang.proofs.WALK_INPUT_E,
+            "W" => sang.proofs.WALK_INPUT_W,
+            _ => {
+                invalid = true
+                0u32
+            },
         }
-        for _ in 0u64..20u64 {
-            let pos = sang.proofs.walk_apply_input(world, x, z, word, SPEED, RADIUS)
-            x = pos.0
-            z = pos.1
+        if invalid {
+            break
         }
-        turn += 1u64
-        if (x - 3.0f32).abs() < RADIUS && (z + 1.0f32).abs() < RADIUS { parcel = true }
-        if parcel && (x - GOAL_X).abs() < RADIUS && (z - GOAL_Z).abs() < RADIUS {
-            return ("delivered", turn, parcel, x, z)
+        let k = 0u64
+        while k < COURIER_TICKS_PER_MOVE {
+            sang.proofs.replay_push(mut log, word)
+            k += 1u64
         }
-        if turn == 12u64 { return ("timeout", turn, parcel, x, z) }
+        i += 1u64
     }
-    ("playing", turn, parcel, x, z)
+    let initial = courier_state_new(world, speed)?
+    let (state, fingerprints) = sang.proofs.replay_run_words(log, move initial, courier_step, courier_full_hash)
+    let n = state.tick
+    let kept: Vec<u64> = []
+    let j = 0u64
+    while j < n {
+        kept.push(fingerprints[j])
+        j += 1u64
+    }
+    let counted = if courier_status(state) == .Playing { invalid } else { false }
+    CourierRun { log: sang.proofs.replay_prefix(log, n), fingerprints: kept, state: state, invalid: counted }
 }
+
+fn pf_courier(moves: [str]) -> (str, u64, bool, f32, f32) {
+    let world = pf_world(false)
+    let run = try { courier_run(moves, world, SPEED)? } catch {
+        sang.game.IdError.Exhausted => return ("invalid", 0u64, false, SPAWN_X, SPAWN_Z),
+    }
+    let s = run.state
+    let st = if run.invalid { CourierStatus.Invalid } else { courier_status(s) }
+    (courier_status_name(st), s.tick / COURIER_TICKS_PER_MOVE, courier_parcel(s), s.x, s.z)
+}
+
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {

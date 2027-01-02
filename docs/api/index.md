@@ -25,6 +25,7 @@ dependencies, capabilities and test counts.
 | `sang_editor` (`editor/`) | [editor.md](editor.md) | Visual scene editor: studio shell, viewport, panels, tools, notes, lighting, thumbnails, undo/redo, reload/export, headless captures |
 | `sang_editor` (`editor/`) | [editor-messages.md](editor-messages.md) | Message box: local configurable command on a candidate copy, diff, explicit Send, Accept and Cancel |
 | `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, prefix exploration, traversal bot |
+| `sang.game` | [game.md](game.md) | Persistent ids never reissued, bounded ordered event queue with signaled overflow, zone triggers (enter/exit/once/tick delay), ordered objectives with data rules, entity prefabs with variants; component fingerprints fold into replay_run |
 | `sang.assets.gltf` | [glb-dress.md](glb-dress.md) | Bone-name dressing of rigged characters: skinned pieces, rigid attachments, node hiding, material tuning |
 | `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow and normal antialiasing |
 | `sang.render` | [gpu-forward.md](gpu-forward.md) | Forward 3D pass, depth buffer, clipping and mesh submission |
@@ -70,7 +71,7 @@ benchmarks; `examples/README.md` lists commands and expected reports.
 
 | Example package | Folder | Focus |
 |---|---|---|
-| `minimal` | `examples/minimal/` | Deterministic fixed-timestep simulation, fixed clock and isometric projection |
+| `minimal` | `examples/minimal/` | Deterministic fixed-timestep simulation, fixed clock, isometric projection and the base-engine replay adapter |
 | `crowd` | `examples/crowd/` | Staged battle scene on the full GPU path and benchmark matrix |
 | `street` | `examples/street/` | Night street scene, asynchronous loading, materials, lights, fog, rain, culling and cinematic `cine.scene` |
 | `static_dense` | `examples/static_dense/` | Dense static-decor capture and benchmark: 2000 instances of nine existing models, prepared submission path |

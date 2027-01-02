@@ -1,8 +1,8 @@
 # Game proofs
 
 Deterministic game proofs (package `sang.proofs`, folder `sang/proofs/`,
-namespace `sang.proofs`, caps `[.Fs]`, deps `minimal`, `sang.collision`,
-`sang.nav.grid`, `sang.core.time`; 28 tests): per-step fingerprints, replay
+namespace `sang.proofs`, caps `[.Fs]`, deps `sang.collision`, `sang.nav.grid`,
+`sang.core.time`; 34 tests): per-step fingerprints, replay
 logs and comparison, crash replays with minimization, prefix exploration, and a
 traversal bot.
 CPU-only: no GPU, no window, no clock. See [the design](../design/game-proofs.md).
@@ -23,7 +23,6 @@ values, in a fixed field order.
 | `proof_hash_bool` | `fn (mut h: ProofHasher, v: bool)`, in place |
 | `proof_hash_bytes` | `fn (mut h: ProofHasher, bytes: [u8])`, in place |
 | `proof_hasher_value` | `fn (h: ProofHasher) -> u64` |
-| `engine_state_hash` | `fn (s: minimal.EngineState) -> u64`, mirrors `same_state` (debug field not hashed) |
 | `ProofChain` | rolling chain: `pub tick: u64` + priv hash |
 | `proof_chain_new` | `fn (seed: u64) -> ProofChain` |
 | `proof_chain_step` | `fn (mut c: ProofChain, state_hash: u64) -> u64`, per-step fingerprint |
@@ -33,8 +32,8 @@ values, in a fixed field order.
 ```
 let chain = proof_chain_new(seed)
 let fingerprints: Vec<u64> = []
-// after each fixed tick:
-fingerprints.push(proof_chain_step(mut chain, engine_state_hash(state)))
+// after each fixed tick, hashed by the game:
+fingerprints.push(proof_chain_step(mut chain, game_state_hash(state)))
 // compare two runs:
 let divergence = proof_first_divergence(run_a.view_of(), run_b.view_of())
 ```
@@ -42,8 +41,7 @@ let divergence = proof_first_divergence(run_a.view_of(), run_b.view_of())
 ## Replay logs — `replay.blood`
 
 One u32 input word per tick (tick = index); the word meaning is game-defined.
-`replay_input_default` maps words to `minimal.Input` (1 Left, 2 Right,
-3 Up, 4 Down, 5 Reset, anything else Idle).
+The base-engine word mapping lives with the engine in `examples/minimal`.
 
 | Item | Signature |
 |---|---|
@@ -55,14 +53,12 @@ One u32 input word per tick (tick = index); the word meaning is game-defined.
 | `replay_push` | `fn (mut log: ReplayLog, input: u32)`, in place |
 | `replay_len` | `fn (log: ReplayLog) -> u64` |
 | `replay_input` | `fn (log: ReplayLog, tick: u64) -> Option<u32>` |
-| `replay_input_default` | `fn (word: u32) -> minimal.Input` |
 | `replay_encode` | `fn (log: ReplayLog) -> Vec<u8>` envelope + payload |
 | `replay_decode` | `fn (bytes: Bytes) -> ReplayLog fails { ReplayError }` |
 | `replay_write` | `fn (path: str, log: ReplayLog) needs { Fs } fails { IoError }` |
 | `replay_read` | `fn (path: str) -> ReplayLog needs { Fs } fails { IoError, ReplayError }` |
 | `replay_run<S: std.Storable, I: std.Storable>` | `fn (log: ReplayLog, move initial: S, map: fn(u32) -> I, step: fn(move S, move I) -> S, hash: fn(S) -> u64) -> (S, Vec<u64>)` |
-| `EngineReplay` | `{ pub final_state: minimal.EngineState, pub fingerprints: Vec<u64> }` |
-| `replay_run_engine` | `fn (log: ReplayLog, move initial: minimal.EngineState, map: fn (u32) -> minimal.Input) -> EngineReplay` |
+| `replay_run_words<S: std.Storable>` | `fn (log: ReplayLog, move initial: S, step: fn(move S, move u32) -> S, hash: fn(S) -> u64) -> (S, Vec<u64>)`, identity word map |
 
 File layout: magic 8 (`SANGRPLY`) + format u32 + flags u32 + payload length u64
 + FNV-1a 64 + payload (seed u64 + count u64 + count words u32, little-endian).
@@ -75,7 +71,7 @@ replay_push(mut log, word)      // one word per tick, during the run
 replay_write(path, log)?
 let back = replay_read(path)?
 let init = initial_state
-let run = replay_run_engine(back, move init, replay_input_default)
+let (final_state, fingerprints) = replay_run(back, move init, map_word, step_tick, hash_state)
 ```
 
 ## Crash replays — `replay.blood`
@@ -187,5 +183,11 @@ Advice to the caller, not done by the bot: on `stuck`, replan from the stop posi
 disagree) makes the bot push, stop progressing, and report stuck: the log
 up to that tick is the replay that shows the problem.
 
+## Base-engine adapter — `examples/minimal`
 
-
+The adapter that replays a log over the base `minimal.EngineState`
+(`engine_state_hash`, `replay_input_default`, `EngineReplay`, `replay_run_engine`)
+lives with the engine it adapts, in `examples/minimal/engine_replay.blood`,
+not in this package: `sang.proofs` stays free of any game dependency.
+Its tests, including fingerprints pinned to their pre-move values, are in
+`examples/minimal/engine_replay_tests.blood`.
