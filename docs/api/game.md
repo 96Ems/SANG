@@ -124,7 +124,8 @@ the field it names. Everything is data: no code is generated. Variants
 reference base models only; there is no chaining. Resolution and the typed
 accessors fail with `PrefabError`: `.UnknownVariant`, `.UnknownModel`,
 `.UnknownField` (an override naming a field the base does not have),
-`.DuplicateField` and `.TypeMismatch`.
+`.DuplicateField` (a repeated field name in a model or in two
+overrides) and `.TypeMismatch`.
 
 - `prefab_model(set, name)` — the model by name (fails `.UnknownModel`,
   `.DuplicateField`).
