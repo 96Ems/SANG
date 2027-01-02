@@ -1,0 +1,205 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::convex_mesh — convex shapes (box, cylinder, convex hull)
+// against triangle meshes, by sample points (same family as the heightfield
+// path: bf_sample_count / bf_sample_local).
+//
+// Each sample point is tested against the candidate triangles (per-triangle
+// AABB reject against the sample cloud bounds expanded by the margin; the
+// reject is one-sided on Y so a cloud below a triangle keeps it as a deep
+// penetration candidate). A sample whose projection falls inside a triangle
+// resolves against the face plane at any depth behind it (point samples
+// carry no radius, heightfield semantics) or speculatively within the margin
+// above it (negative penetration, like box_field.blood). A sample in an
+// edge/vertex region only resolves within the margin of the feature, through
+// the candidate planes of the triangle and its neighbors (tc_edge_planes).
+// The winning plane is the minimum signed distance among all candidates
+// within the margin: deepest behind-plane (concave pushout), else closest
+// plane below (anti-ghost on coplanar seams), matching tc_resolve structure.
+// Degenerate triangles are skipped. Normal from the mesh toward the shape;
+// the dispatch wrapper flips it. Feature kinds match terrain_contact.blood:
+// 0 face within margin, 1 edge/vertex closest plane, 2 behind-plane.
+//
+// Candidate triangles come from the static per-mesh bvh built in
+// ShapeStore.add_mesh (one leaf per triangle, tight bounds): the query box
+// is the accept region padded by a few ulps of the coordinate scale so
+// float rounding at the box faces cannot drop an accepted triangle, the
+// exact accept test is re-applied to each queried triangle, and survivors
+// are sorted ascending — the candidate set and order are bit-identical to
+// the full scan. A query buffer overflow, or more than CM_MAX_CAND
+// accepted triangles, falls back to the full scan, exactly like before.
+// ============================================================================
+
+/// Candidate triangle cap per pair; beyond it the full triangle loop runs
+/// (correct but slower) — deterministic either way.
+priv const CM_MAX_CAND: u64 = 128u64
+
+/// Selection state of one sample across candidate planes: the minimum
+/// signed distance wins (deepest behind-plane, else closest plane below).
+@derive(Copy)
+priv struct CmBest {
+    pub found: bool
+    pub sd: f32
+    pub n: math.Vec3
+    pub t: u64
+    pub kind: u32
+}
+
+/// Considers one candidate plane for a sample. Planes more than marg above
+/// are ignored; behind-plane candidates are kept at any depth. The minimum
+/// signed distance wins, lowest triangle index on ties. base is 0 for a face
+/// plane, 1 for an edge/vertex plane; behind-plane contacts encode kind 2.
+priv fn cm_consider(best: CmBest, sd: f32, n: math.Vec3, t: u64, base: u32, marg: f32) -> CmBest {
+    if sd > marg { return best }
+    if best.found && sd >= best.sd { return best }
+    let kind = if sd < 0.0f32 { 2u32 } else { base }
+    CmBest { found: true, sd: sd, n: n, t: t, kind: kind }
+}
+
+/// TriMesh (A) vs convex (B): sample-point contacts against the candidate
+/// triangles. Normal from the mesh toward the shape, mid-surface points,
+/// penetration = -sd (positive behind the plane, negative down to -margin
+/// for speculative contacts). Empty manifold for stale ids, non-finite
+/// poses, non-convex shapes or when no sample is within the margin.
+pub fn collide_trimesh_convex(store: ShapeStore, mesh: MeshId, mesh_pose: ShapePose, shape: Shape, shape_pose: ShapePose, margin: f32) -> ShapeManifold {
+    if !shape_pose.position.is_finite() || !mesh_pose.position.is_finite() { return ShapeManifold.EMPTY }
+    if !std.f32.is_finite(margin) { return ShapeManifold.EMPTY }
+    let marg = if margin < 0.0f32 { 0.0f32 } else { margin }
+    if !store.meshes.valid(mesh.slot, mesh.gen) { return ShapeManifold.EMPTY }
+    let ms = store.meshes.slots[mesh.slot.to_u64()]
+    let .Some(m) = ms.value else { return ShapeManifold.EMPTY }
+    let mrot = if mesh_pose.rotation.is_finite() { mesh_pose.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let mpose = ShapePose { position: mesh_pose.position, rotation: mrot }
+    let srot = if shape_pose.rotation.is_finite() { shape_pose.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let n_samples = bf_sample_count(store, shape)
+    if n_samples == 0u64 || n_samples > 18u64 { return ShapeManifold.EMPTY }
+    // Sample points in mesh-local space + their bounds.
+    let pts: [math.Vec3; 18] = [math.Vec3.ZERO; 18]
+    let cmin = math.Vec3.new(1e9f32, 1e9f32, 1e9f32)
+    let cmax = math.Vec3.new(-1e9f32, -1e9f32, -1e9f32)
+    for i in 0..n_samples {
+        let sl_opt = bf_sample_local(store, shape, i)
+        let .Some(sl) = sl_opt else { return ShapeManifold.EMPTY }
+        let pw = np_to_world(shape_pose.position, srot, sl)
+        let pl = np_to_local(mpose.position, mrot, pw)
+        pts[i] = pl
+        cmin = cmin.min(pl)
+        cmax = cmax.max(pl)
+    }
+    // Candidate triangles: same accept rule as the full scan (aabb overlap
+    // with the cloud bounds + margin, one-sided on Y), collected through
+    // the mesh bvh instead of scanning every triangle. The query box is
+    // the accept region padded by a few ulps (tc_padded_query); the exact
+    // accept test is re-applied per queried triangle and survivors are
+    // sorted ascending, so the set and order are bit-identical to the full
+    // scan. Query buffer overflow falls back to the full scan below.
+    let tri_count = m.indices.len() / 3u64
+    let cand: [u64; 256] = [0u64; 256]
+    let cand_count = 0u64
+    let overflow = false
+    let q = tc_padded_query(math.Aabb.new(
+        math.Vec3.new(cmin.x - marg, cmin.y - marg, cmin.z - marg),
+        math.Vec3.new(cmax.x + marg, m.local_aabb.max.y, cmax.z + marg)))
+    let buf: [u32; 256] = [0u32; 256]
+    let qr = m.bvh.query_fixed(q, mut buf) ?? BvhFixedQuery { count: 0u64, overflow: true }
+    if qr.overflow {
+        // Full scan fallback: the pre-acceleration loop, verbatim.
+        for t in 0..tri_count {
+            let a = m.vertices[m.indices[t * 3u64].to_u64()]
+            let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+            let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+            let tmin = a.min(b).min(c)
+            let tmax = a.max(b).max(c)
+            if cmax.x < tmin.x - marg || cmin.x > tmax.x + marg { continue }
+            if cmin.y > tmax.y + marg { continue }
+            if cmax.z < tmin.z - marg || cmin.z > tmax.z + marg { continue }
+            if cand_count < CM_MAX_CAND {
+                cand[cand_count] = t
+                cand_count += 1u64
+            } else {
+                overflow = true
+            }
+        }
+    } else {
+        for k in 0..qr.count {
+            let t = buf[k].to_u64()
+            let a = m.vertices[m.indices[t * 3u64].to_u64()]
+            let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+            let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+            let tmin = a.min(b).min(c)
+            let tmax = a.max(b).max(c)
+            if cmax.x < tmin.x - marg || cmin.x > tmax.x + marg { continue }
+            if cmin.y > tmax.y + marg { continue }
+            if cmax.z < tmin.z - marg || cmin.z > tmax.z + marg { continue }
+            if cand_count < CM_MAX_CAND {
+                cand[cand_count] = t
+                cand_count += 1u64
+            } else {
+                overflow = true
+            }
+        }
+        if !overflow { tc_sort_u64_asc(mut cand, cand_count) }
+    }
+    if cand_count == 0u64 && !overflow { return ShapeManifold.EMPTY }
+    let raw: [ContactPoint; 16] = [ContactPoint.ZERO; 16]
+    let raw_count = 0u64
+    for i in 0..n_samples {
+        let pl = pts[i]
+        let best = CmBest { found: false, sd: 0.0f32, n: math.Vec3.Y, t: 0u64, kind: 0u32 }
+        let n_cand = if overflow { tri_count } else { cand_count }
+        for k in 0..n_cand {
+            let ti = if overflow { k } else { cand[k] }
+            let a = m.vertices[m.indices[ti * 3u64].to_u64()]
+            let b = m.vertices[m.indices[ti * 3u64 + 1u64].to_u64()]
+            let c = m.vertices[m.indices[ti * 3u64 + 2u64].to_u64()]
+            let n0 = b.sub(a).cross(c.sub(a))
+            let nl = n0.length()
+            if nl <= 1e-12f32 { continue }
+            let n = n0.scale(1.0f32 / nl)
+            let ct = tc_closest_tri(pl, a, b, c)
+            let interior = ct.b0 > TC_EDGE_EPS && ct.b1 > TC_EDGE_EPS && ct.b2 > TC_EDGE_EPS
+            if interior {
+                let sd = pl.sub(a).dot(n)
+                best = cm_consider(best, sd, n, ti, 0u32, marg)
+            } else {
+                let d = pl.sub(ct.q).length()
+                if d <= marg {
+                    let ns: [math.Vec3; 9] = [math.Vec3.ZERO; 9]
+                    let sds: [f32; 9] = [0.0f32; 9]
+                    let ids: [u64; 9] = [0u64; 9]
+                    let pc = tc_edge_planes(m, ti, pl, mut ns, mut sds, mut ids)
+                    for j in 0..pc {
+                        best = cm_consider(best, sds[j], ns[j], ids[j], 1u32, marg)
+                    }
+                }
+            }
+        }
+        if best.found {
+            let mid_local = pl.sub(best.n.scale(best.sd * 0.5f32))
+            let cp = ContactPoint {
+                point: np_to_world(mpose.position, mrot, mid_local),
+                normal: mrot.mul_vec3(best.n),
+                penetration: -best.sd,
+                feature: tc_feature(best.t, best.kind),
+            }
+            if raw_count < TC_MAX_RAW {
+                raw[raw_count] = cp
+                raw_count += 1u64
+            } else {
+                let worst = 0u64
+                for j in 1..TC_MAX_RAW {
+                    if raw[j].penetration < raw[worst].penetration { worst = j }
+                }
+                if cp.penetration > raw[worst].penetration { raw[worst] = cp }
+            }
+        }
+    }
+    sm_reduce(raw, raw_count)
+}
+
+/// Convex (A) vs trimesh (B): flipped wrapper, normal from the shape toward
+/// the mesh. Used by the dispatch for rank(convex) < rank(trimesh).
+pub fn collide_convex_trimesh(store: ShapeStore, shape: Shape, shape_pose: ShapePose, mesh: MeshId, mesh_pose: ShapePose, margin: f32) -> ShapeManifold {
+    sm_flip(collide_trimesh_convex(store, mesh, mesh_pose, shape, shape_pose, margin))
+}

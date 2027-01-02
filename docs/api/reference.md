@@ -115,6 +115,9 @@ module documents in this directory.
 - limb_ik (fn)
 - limb_solve (fn)
 - feet_solve (fn)
+- foot_lock_new (fn)
+- foot_lock_step (fn)
+- foot_lock_solve (fn)
 - hand_solve (fn)
 ## Camera — camera.blood
 
@@ -273,6 +276,10 @@ module documents in this directory.
 - glb_rigged_scene_bind_pose (fn)
 - glb_rigged_scene_pose_clip_at (fn)
 - glb_rigged_scene_pose_blend_clips (fn)
+- GlbLocals (struct)
+- glb_rigged_scene_capture_blend (fn)
+- glb_rigged_scene_capture_toward (fn)
+- glb_rigged_scene_pose_from_capture (fn)
 - glb_rigged_scene_pose_retarget (fn)
 - glb_rigged_scene_pose_upper_body (fn)
 - glb_rigged_scene_pose_mask (fn)
@@ -698,7 +705,7 @@ module documents in this directory.
 - gpu_set_textures_enabled (fn)
 - gpu_set_material_textures (fn)
 - gpu_tex_count (fn)
-- gpu_live_counts (fn), GpuLiveCounts (struct), gpu_model_count (fn)
+- gpu_live_counts (fn), GpuLiveCounts (struct), gpu_model_count (fn), gpu_engine_allocated_bytes (fn)
 - GPU_ERR_CAPACITY, GPU_ERR_GPU_INIT (const: GPU error codes of a refused host array or object)
 - GPU_ERR_NO_DXC (const: attach refused on Windows when dxcompiler.dll/dxil.dll are not loadable)
 - resource_gpu_error (fn): GPU code of the refusal that failed a registry entry, 0 when none
