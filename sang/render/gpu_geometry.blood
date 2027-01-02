@@ -341,7 +341,33 @@ fn GpuGraph.need_shadow(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } 
 }
 
 /// Depth of the scene seen from the light.
-fn GpuGraph.shadow_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } {
+fn gpu_model_alpha_masked(m: sang.core.render_api.GpuModel) -> bool needs { sang.core.render_api.GpuHost } {
+    let materials = gpu_model_materials(m)
+    let i = 0u64
+    while i < materials.len() {
+        if materials[i].flags & GPU_MAT_ALPHA_MASK != 0u32 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Depth-only fragment pipeline for alpha-MASK models. Created lazily in its
+/// own scope and remembered in a private host array: opaque models keep the
+/// original vertex-only shadow pipeline, and no public contract changes.
+fn GpuGraph.need_alpha_shadow(mut g: GpuGraph) -> u32 needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let existing = gpu_alpha_shadow_handle()
+    if existing != 0u32 { return existing }
+    g.need_textures()?
+    let code = GPU_ERR_SHADOW
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_SHADOW_ALPHA)
+    let shader = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_TEX_GROUP2, WGSL_TEX_SAMPLE, WGSL_R2_SHADOW_ALPHA_FS], code)?
+    let layout = gpu_pipeline_layout([g.r.skin.frame_layout, g.r.skin.model_layout, g.r.core.texture_layout], code)?
+    let pipeline = g.pipeline(sang.core.render_api.GpuPipelineDesc { layout, shader, depth: sang.core.render_api.GPU_DEPTH_WRITE, target_count: 0 }, "vs_main", "fs_shadow_alpha", code)?
+    gpu_put_alpha_shadow_handle(pipeline)
+    pipeline
+}
+
+fn GpuGraph.shadow_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
     let s = g.r.shadow
     sang.core.render_api.GpuHost.upload_frame(s.uniform, 0, std.mem.size_of<sang.core.render_api.GpuFrame>(), sang.core.render_api.GpuFrame { view_proj: g.shadow.uniform.light_vp }, 1)
     let u = g.shadow.uniform
@@ -351,6 +377,17 @@ fn GpuGraph.shadow_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) need
     u.params2[3] = s.size.to_f32()
     sang.core.render_api.GpuHost.upload_shadow(g.r.lighting.shadow_uniform, 0, std.mem.size_of<sang.core.render_api.GpuShadowUniform>(), u, 1)
     g.stats.bytes_frame += std.mem.size_of<sang.core.render_api.GpuFrame>() + std.mem.size_of<sang.core.render_api.GpuShadowUniform>()
+    // Create the lazy pipeline before opening the command buffer, never in
+    // the middle of a pass. Opaque-only scenes never pay for it.
+    let alpha_pipeline = 0u32
+    let i = 0u64
+    while i < batches.len() && alpha_pipeline == 0u32 {
+        let b = batches[i]
+        if b.shadow != 0u64 && gpu_model_alpha_masked(g.models[b.slot]) {
+            alpha_pipeline = g.need_alpha_shadow()?
+        }
+        i += 1u64
+    }
     let none: [u32; 0] = []
     g.cmd.begin_many(none, s.view, [0.0, 0.0, 0.0, 0.0])
     if merged {
@@ -366,8 +403,15 @@ fn GpuGraph.shadow_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) need
     for b in batches {
         if b.shadow == 0 { continue }
         let m = g.models[b.slot]
-        g.cmd.pipeline(s.model_pipeline)
-        g.bind_model(m, s.model_group)
+        if alpha_pipeline != 0u32 && gpu_model_alpha_masked(m) {
+            g.cmd.pipeline(alpha_pipeline)
+            g.bind_model(m, s.model_group)
+            let group = if m.texture_group != 0u32 { m.texture_group } else { g.r.textures.none }
+            g.cmd.bind(2, group)
+        } else {
+            g.cmd.pipeline(s.model_pipeline)
+            g.bind_model(m, s.model_group)
+        }
         g.cmd.draw_indexed(m.index_count, b.shadow, 0, b.shadow_first)
         g.stats.shadow_draws += 1
         g.stats.shadow_indices += m.index_count * b.shadow

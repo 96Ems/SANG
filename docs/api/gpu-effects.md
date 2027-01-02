@@ -192,9 +192,9 @@ normal-maps.md (PBR section).
   `ExternalImageUri` 44 (external uri — never a silent load),
   `UnsupportedImageMime` 45, `MissingImageBufferView` 46,
   `UnsupportedTexcoordSet` 47 (texCoord != 0), `BadSamplerFilter` 48,
-  `TooManyModelTextures` 49, `UnsupportedAlphaMode` 50 (alphaMode
-  MASK/BLEND on the textured path — explicit refusal, the shader forces
-  alpha = 1); `IndexOutOfRange` 12 / `AccessorOutOfBounds` 20 for bounds.
+  `TooManyModelTextures` 49, `UnsupportedAlphaMode` 50 (alphaMode BLEND or
+  unknown — typed refusal; MASK is accepted with `alphaCutoff`);
+  `IndexOutOfRange` 12 / `AccessorOutOfBounds` 20 for bounds.
 - GPU: `SANG_GPU_ERR_TEX` 13 (decode/format), `TEX_SLOTS` 14 (invalid slot
   / unknown id), `TEX_STATE` 15 (pipeline state).
 - Decoding (`gpu_tex_*`): OK 0, ARG 1, FORMAT 2, PNG 3, JPEG 4, CAP 5,
@@ -265,11 +265,17 @@ normal-maps.md (PBR section).
   (255,188,0)). A/B: without `--textures` the texture probes FAIL (rc 6,
   factor-only (255,255,255)) and slot NONE renders the SAME orange in both
   runs (fallback bit-identical to the untextured path).
-- **alphaMode**: MASK/BLEND explicitly refused (`UnsupportedAlphaMode` 50)
-  at resolution on the textured path (the shader forces alpha = 1); the
-  factor-only path (without baseColorTexture) is unchanged; versioned
-  OPAQUE assets pass. Tests + end-to-end proof (MASK fixture -> exit 1 +
-  explicit message).
+- **alphaMode**: `GlbAlphaMode` parses OPAQUE/MASK and refuses BLEND or
+  unknown modes (`UnsupportedAlphaMode` 50). MASK carries `alphaCutoff`
+  (glTF default 0.5, validated in [0,1]) into `GPU_MAT_ALPHA_MASK` and the
+  upper 24 bits of the material flags; `gpu_mat_alpha_cutoff` is the CPU
+  mirror (0, 0.5 and 1 exact, precision ~6e-8). The cutoff is read only for
+  MASK; OPAQUE ignores it as before. The R2 forward/deferred geometry passes
+  reuse their single RGBA base-colour sample for alpha, and the lazy alpha
+  shadow pipeline discards below cutoff.
+  doubleSided keeps the back-face normal flip. OPAQUE materials keep their
+  original writes bit for bit. GPU proof: front/back cutout quad, opaque
+  control and shadow-map comparison in `gpu_alpha_mask_tests.blood`.
 - **Leak on partial textured G-buffer pipeline failure**:
   `sang_gpu_ensure_gbuf_tex_pipelines` assigned `r1_gbuf_tex_pipeline` /
   `r2_gbuf_tex_pipeline` directly; if R1 succeeded and R2 failed, the R1
@@ -310,13 +316,16 @@ normal-maps.md (PBR section).
   substitutes when a baseColorTexture exists — pixels therefore differ
   slightly from the "always-OFF historical" run (proven and explained by
   measurements). This is documented behavior, not a silent fallback.
-- Alpha/transparency (explicit distinction): **with** baseColorTexture,
-  alphaMode MASK/BLEND are explicitly refused (error 50) because the
-  shader forces alpha = 1; **without** baseColorTexture (factor-only path),
-  MASK/BLEND remain the unchanged HISTORICAL behavior: the material is
-  rendered with its factors, alpha is ignored (no refusal, no blending) —
-  this is the pre-textures behavior, distinct from the refusal above. Only
-  OPAQUE (explicit or glTF default) is accepted on the textured path.
+- Alpha/transparency: MASK is implemented with the baseColor factor alpha
+  times the baseColorTexture alpha (or factor alpha alone without a map),
+  in the R2 forward/deferred geometry passes and in the shadow pass.
+  BLEND and unknown modes remain typed refusals (error 50). The cutoff is
+  packed in the upper 24 bits of `GpuModelMaterial.flags`, so the public
+  `@repr(C)` material layout is unchanged. OPAQUE materials do not take the
+  discard branch and keep their previous output bit for bit. Coarse mipmaps
+  still box-average alpha: 25 % opaque coverage on an 8x8 card becomes alpha
+  64/255 in the 1x1 level 3 and is discarded at the default 0.5 cutoff. The
+  measured sparse-foliage limit and its mitigations are in `normal-maps.md`.
 
 ### Viewer and proofs
 

@@ -1,0 +1,271 @@
+namespace sang.host_tests
+
+// GPU proof of glTF alpha MASK (GPU_MAT_ALPHA_MASK + 24-bit packed cutoff):
+// a double-sided vertical quad samples a real 2x2 RGBA texture whose left
+// column is transparent and right column opaque. Front/back captures check
+// the cutout and the back-face normal flip; an otherwise identical OPAQUE
+// model is the control. The shadow-map comparison proves the depth pass
+// discards too. A pure test measures the sparse-foliage mipmap limit.
+
+priv fn amask_vertex(x: f32, y: f32, u: f32, v: f32) -> sang.core.render_api.GpuSkinVertex {
+    sang.core.render_api.GpuSkinVertex {
+        position: math.Vec3.new(x, y, 0.0f32),
+        pad0: 0.0f32,
+        normal: math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        pad1: 0.0f32,
+        uv: math.Vec2.new(u, v),
+        pad2: math.Vec2.new(0.0f32, 0.0f32),
+        joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        weights: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        mat_pad: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+    }
+}
+
+priv fn amask_material(mask: bool) -> sang.assets.gltf.GlbMaterial {
+    sang.assets.gltf.GlbMaterial {
+        name: if mask { "mask" } else { "opaque" },
+        base_color: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        emissive: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 0.8f32,
+        double_sided: true,
+        alpha_mode: if mask { .Mask } else { .Opaque },
+        alpha_cutoff: 0.5f32,
+    }
+}
+
+priv fn amask_data(mask: bool) -> sang.render.GpuModelData {
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = [sang.render.gpu_model_material_from_glb(amask_material(mask))]
+    let vertices: Vec<sang.core.render_api.GpuSkinVertex> = [
+        amask_vertex(-20.0f32, -20.0f32, 0.05f32, 0.05f32),
+        amask_vertex(20.0f32, -20.0f32, 0.95f32, 0.05f32),
+        amask_vertex(20.0f32, 20.0f32, 0.95f32, 0.95f32),
+        amask_vertex(-20.0f32, 20.0f32, 0.05f32, 0.95f32),
+    ]
+    sang.render.GpuModelData {
+        vertices: vertices,
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        materials: materials,
+        joint_count: 0u64,
+        primitive_count: 1u64,
+        mat_gltf_textures: [1u64],
+    }
+}
+
+/// Raw RGBA chain, no PNG dependency: level 0 = 2x2 (left alpha 0, right
+/// alpha 255), level 1 = 1x1 box average (alpha 128). White RGB throughout.
+priv fn amask_texture() -> u64 needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    let pixels: Vec<u8> = [
+        255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 128u8,
+    ]
+    let a = sang.core.render_api.GpuHost.array_new()
+    assert a != 0u32
+    assert sang.core.render_api.GpuHost.set_u8(a, 1u64, pixels.view_of()) != 0u64
+    sang.render.gpu_texture_register_staged(sang.render.GpuStagedTexture {
+        width: 2u64,
+        height: 2u64,
+        levels: 2u64,
+        format: sang.assets.textures.GPU_TEX_FMT_PNG,
+        sampler: sang.assets.gltf.glb_sampler_default(),
+        a_pixels: a,
+        normal: 0u32,
+    })
+}
+
+priv fn amask_frame(vp: math.Mat4, inv: math.Mat4, eye: math.Vec3, near: f32, far: f32, model: u64, lights: [sang.core.render_api.GpuLight], w: u64, h: u64) -> Vec<u8> needs { sang.core.render_api.GpuHost, std.test.Asserts, std.sys.Stdio } {
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    sang.render.gpu_set_eye(eye)
+    sang.render.gpu_hdr_set_inv_view_proj(inv)
+    sang.render.gpu_hdr_set_clip_planes(near, far)
+    let _ = sang.render.gpu_hdr_set_lights(lights)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    assert sang.render.gpu_submit_static_instance(model, sang.render.model_matrix(sang.render.ModelTransform {}), white)
+    let cap = sang.render.gpu_offscreen_capture(w, h)
+    if cap is .None {
+        let msg = "alpha_mask capture refused error="
+        std.text.push_u64(mut msg, sang.render.gpu_last_error())
+        std.sys.Stdio.eprintln(msg)
+    }
+    assert cap is .Some
+    let img = cap ?? Vec.filled(1u64, 0u8)
+    assert img.len() == w * h * 4u64
+    img
+}
+
+priv fn amask_mean(img: [u8], w: u64, h: u64, channel: u64) -> f32 {
+    let s = 0.0f32
+    let n = 0.0f32
+    let i = 0u64
+    while i + 4u64 <= img.len() {
+        s += img[i + channel].to_f32()
+        n += 1.0f32
+        i += 4u64
+    }
+    s / n
+}
+
+priv fn amask_opaque_mean(normal: [u8], albedo: [u8], channel: u64) -> f32 {
+    let s = 0.0f32
+    let n = 0.0f32
+    let i = 0u64
+    while i + 4u64 <= normal.len() {
+        if albedo[i] > 128u8 {
+            s += normal[i + channel].to_f32()
+            n += 1.0f32
+        }
+        i += 4u64
+    }
+    if n == 0.0f32 { return 0.0f32 }
+    s / n
+}
+
+priv fn amask_dump(tag: str, img: [u8], w: u64, h: u64) needs { std.sys.Fs } {
+    let _ = try {
+        let rgb = Vec.new<u8>()
+        let i = 0u64
+        while i + 4u64 <= img.len() {
+            rgb.push(img[i])
+            rgb.push(img[i + 1u64])
+            rgb.push(img[i + 2u64])
+            i += 4u64
+        }
+        let png = sang.assets.textures.encode_png_rgb(w, h, rgb.view_of())
+        std.sys.Fs.make_dir_all("out")?
+        let path = "out/alpha-mask-"
+        path.push(tag)
+        path.push(".png")
+        std.sys.Fs.write(path, png)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 1u64,
+    }
+}
+
+test "gpu alpha: MASK cutout front/back, back normal and shadow discard" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 640u64
+        let h = 360u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "gpu-alpha-mask", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let tex = amask_texture()
+        assert tex != 0u64
+        defer sang.render.gpu_free_texture(tex)
+        sang.render.gpu_set_textures_enabled(true)
+        let md = amask_data(true)
+        let mask = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move md, [tex])?)
+        assert mask != 0u64
+        defer sang.render.gpu_free_model(mask)
+        let od = amask_data(false)
+        let opaque = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move od, [tex])?)
+        assert opaque != 0u64
+        defer sang.render.gpu_free_model(opaque)
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.20f32, 0.22f32, 0.26f32), 1.0f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32)]
+        sang.render.gpu_shadow_set_enabled(true)
+        sang.render.gpu_shadow_set_caster(0u64)
+        sang.render.gpu_shadow_set_size(256u64)
+        sang.render.gpu_shadow_set_params(0.002f32, 0.02f32, 0.1f32, 20.0f32)
+        sang.render.gpu_shadow_set_light_vp(sang.render.gpu_shadow_light_vp(math.Vec3.ZERO, math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 10.0f32, 3.0f32, 0.1f32, 20.0f32))
+        let front = sang.render.ortho_camera(math.Vec3.new(0.0f32, 0.0f32, 10.0f32), math.Vec3.ZERO, math.Vec3.Y, 3.0f32, 0.1f32, 100.0f32)
+        let back = sang.render.ortho_camera(math.Vec3.new(0.0f32, 0.0f32, -10.0f32), math.Vec3.ZERO, math.Vec3.Y, 3.0f32, 0.1f32, 100.0f32)
+        let fvp = sang.render.ortho_view_projection(front, w.to_f32(), h.to_f32())
+        let bvp = sang.render.ortho_view_projection(back, w.to_f32(), h.to_f32())
+        let finv = match math.Mat4.try_inverse(fvp) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+        let binv = match math.Mat4.try_inverse(bvp) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+
+        // Shadow first: the MASK map keeps more far depth than the identical
+        // OPAQUE control. Without the alpha shadow pipeline this fails here.
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_SHADOW_MAP)
+        let shadow_m_img = amask_frame(fvp, finv, front.eye, front.z_near, front.z_far, mask, lights.view_of(), w, h)
+        let shadow_o_img = amask_frame(fvp, finv, front.eye, front.z_near, front.z_far, opaque, lights.view_of(), w, h)
+        let shadow_m = amask_mean(shadow_m_img.view_of(), w, h, 0u64)
+        let shadow_o = amask_mean(shadow_o_img.view_of(), w, h, 0u64)
+        assert shadow_m > shadow_o + 20.0f32
+
+        // Geometry: roughly half the quad survives on both faces, while the
+        // OPAQUE control keeps the whole quad. No alpha discard fails here.
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_ALBEDO)
+        let front_img = amask_frame(fvp, finv, front.eye, front.z_near, front.z_far, mask, lights.view_of(), w, h)
+        let back_img = amask_frame(bvp, binv, back.eye, back.z_near, back.z_far, mask, lights.view_of(), w, h)
+        let opaque_img = amask_frame(fvp, finv, front.eye, front.z_near, front.z_far, opaque, lights.view_of(), w, h)
+        let front_mean = amask_mean(front_img.view_of(), w, h, 0u64)
+        let back_mean = amask_mean(back_img.view_of(), w, h, 0u64)
+        let opaque_mean = amask_mean(opaque_img.view_of(), w, h, 0u64)
+        assert front_mean > 80.0f32 && front_mean < 180.0f32
+        assert back_mean > 80.0f32 && back_mean < 180.0f32
+        assert (front_mean - back_mean).abs() < 10.0f32
+        assert opaque_mean > 240.0f32
+
+        // Double-sided normal: front is +Z (blue), back is flipped to -Z.
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_NORMAL)
+        let normal_f_img = amask_frame(fvp, finv, front.eye, front.z_near, front.z_far, mask, lights.view_of(), w, h)
+        let normal_b_img = amask_frame(bvp, binv, back.eye, back.z_near, back.z_far, mask, lights.view_of(), w, h)
+        // Measure only surviving texels: discarded ones read the neutral
+        // background normal (128,128,128), not the quad normal.
+        let normal_f_b = amask_opaque_mean(normal_f_img.view_of(), front_img.view_of(), 2u64)
+        let normal_b_b = amask_opaque_mean(normal_b_img.view_of(), back_img.view_of(), 2u64)
+        assert normal_f_b > 240.0f32
+        assert normal_b_b < 15.0f32
+
+        let msg = "alpha_mask shadow_m="
+        std.text.push_f32(mut msg, shadow_m, 2u8)
+        msg.push(" shadow_o=")
+        std.text.push_f32(mut msg, shadow_o, 2u8)
+        msg.push(" albedo_front=")
+        std.text.push_f32(mut msg, front_mean, 2u8)
+        msg.push(" albedo_back=")
+        std.text.push_f32(mut msg, back_mean, 2u8)
+        msg.push(" albedo_opaque=")
+        std.text.push_f32(mut msg, opaque_mean, 2u8)
+        msg.push(" normal_b_front=")
+        std.text.push_f32(mut msg, normal_f_b, 2u8)
+        msg.push(" normal_b_back=")
+        std.text.push_f32(mut msg, normal_b_b, 2u8)
+        std.sys.Stdio.eprintln(msg)
+        amask_dump("shadow-mask", shadow_m_img.view_of(), w, h)
+        amask_dump("shadow-opaque", shadow_o_img.view_of(), w, h)
+        amask_dump("albedo-front", front_img.view_of(), w, h)
+        amask_dump("albedo-back", back_img.view_of(), w, h)
+        amask_dump("albedo-opaque", opaque_img.view_of(), w, h)
+        amask_dump("normal-front", normal_f_img.view_of(), w, h)
+        amask_dump("normal-back", normal_b_img.view_of(), w, h)
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
+
+test "gpu alpha: sparse foliage coverage disappears at a coarse mip" {
+    // 8x8 RGBA with 16 opaque texels (25% coverage), the rest transparent.
+    // The real color mip chain averages alpha down to one texel: alpha 64/255
+    // is below the default 0.5 cutoff, so the whole coarse quad is discarded.
+    let rgba: Vec<u8> = []
+    for i in 0..64u64 {
+        rgba.push(255u8)
+        rgba.push(255u8)
+        rgba.push(255u8)
+        rgba.push(if i < 16u64 { 255u8 } else { 0u8 })
+    }
+    let img = sang.assets.textures.GpuTexImage {
+        width: 8u64,
+        height: 8u64,
+        format: sang.assets.textures.GPU_TEX_FMT_PNG,
+        rgba: rgba,
+    }
+    let chain = sang.assets.textures.tex_packed_chain(move img)
+    let offset = sang.render.tex_level_offset(8u64, 8u64, 3u64)
+    let alpha = chain[offset + 3u64].to_u64()
+    assert alpha == 64u64
+    assert alpha < 128u64
+}

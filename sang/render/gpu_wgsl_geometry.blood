@@ -29,6 +29,15 @@ fn gbuf_pack(n: vec3<f32>, rough: f32, surface: bool, nm_mapped: bool) -> vec4<f
     // geometric normal from the depth derivatives for the surface mask).
     return vec4<f32>((o * 511.0 + 511.0) / 1023.0, rough, select(1.0, select(2.0, 3.0, nm_mapped), surface) / 3.0);
 }
+
+// glTF alpha MASK. Bit 4 enables the test; bits 8..31 pack the cutoff on
+// a 24-bit even scale (0, 0.5 and 1 exact). Opaque materials return false
+// before the comparison, so their shading is unchanged.
+fn alpha_cutout(flags: u32, alpha: f32) -> bool {
+    if ((flags & 16u) == 0u) { return false; }
+    let cutoff = f32((flags >> 8u) & 0xFFFFFFu) / 16777214.0;
+    return alpha < cutoff;
+}
 "
 
 const WGSL_R1_HEAD: str = r"
@@ -390,6 +399,8 @@ fn fs_main(in: FIn) -> @location(0) vec4<f32> {
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
     let lit = fxr.base * (ambient + (1.0 - ambient) * ndl)
         + fxr.glow + vec3<f32>(spec * 0.25);
+    let alpha = m.base_color.a * in.tint.a;
+    if (alpha_cutout(m.flags, alpha)) { discard; }
     return vec4<f32>(lit, 1.0);
 }
 // R3A: second fragment entry of the skin module — writes the deferred G-buffer.
@@ -407,6 +418,8 @@ fn fs_gbuffer(in: FIn) -> GOut {
     let emis = m.emissive * in.tint * select(1.0, frame.params.w, frame.params.w > 0.0);
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
+    let alpha = m.base_color.a * in.tint.a;
+    if (alpha_cutout(m.flags, alpha)) { discard; }
     var out: GOut;
     // Opt-in world-space detail on uploaded opaque models. The else branch is
     // the original G-buffer write, bit for bit; without MODEL_WET (default),
@@ -520,11 +533,11 @@ struct TexInfo { sizes: array<vec4<f32>, 8> };
 "
 
 const WGSL_TEX_SAMPLE: str = r"
-fn sample_base_color(mat_ix: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+fn sample_base_color_rgba(mat_ix: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let slot_count = max(arrayLength(&mat_slots), 1u);
     let raw_slot = mat_slots[min(mat_ix, slot_count - 1u)];
     if (raw_slot == 0xFFFFFFFFu) {
-        return vec3<f32>(1.0, 1.0, 1.0);
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
     let slot = min(raw_slot, 7u);
     let info = tex_info.sizes[slot];
@@ -538,7 +551,15 @@ fn sample_base_color(mat_ix: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -
     if (slot == 5u) { c = textureSampleLevel(tex5, samp5, uv, lod); }
     if (slot == 6u) { c = textureSampleLevel(tex6, samp6, uv, lod); }
     if (slot == 7u) { c = textureSampleLevel(tex7, samp7, uv, lod); }
-    return c.rgb;
+    return c;
+}
+
+fn sample_base_color(mat_ix: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+    return sample_base_color_rgba(mat_ix, uv, dx, dy).rgb;
+}
+
+fn sample_base_alpha(mat_ix: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
+    return sample_base_color_rgba(mat_ix, uv, dx, dy).a;
 }
 
 /// 2c: RGBA sample of a normal map at slot (same LOD rule as the base color).
@@ -698,8 +719,8 @@ fn fs_main_tex(in: FIn) -> @location(0) vec4<f32> {
     let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);
     let spec_power = 8.0 + 120.0 * (1.0 - rough_aa);
     let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * mr.b * (1.0 - rough_aa);
-    let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);
-    let base = m.base_color * in.tint * vec4<f32>(tex, 1.0);
+    let base_sample = sample_base_color_rgba(in.mat_ix, in.uv, dx, dy);
+    let base = m.base_color * in.tint * vec4<f32>(base_sample.rgb, 1.0);
     let emis_s = sample_map_or_white(ex.z, in.uv, dx, dy);
     let emis = m.emissive * vec4<f32>(emis_s.rgb, 1.0) * in.tint * select(1.0, frame.params.w, frame.params.w > 0.0);
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
@@ -708,6 +729,8 @@ fn fs_main_tex(in: FIn) -> @location(0) vec4<f32> {
     let indirect = ambient + (1.0 - ambient) * ndl + ambient * (occ - 1.0);
     let lit = fxr.base * indirect
         + fxr.glow + vec3<f32>(spec * 0.25);
+    let alpha = m.base_color.a * in.tint.a * base_sample.a;
+    if (alpha_cutout(m.flags, alpha)) { discard; }
     return vec4<f32>(lit, 1.0);
 }
 @fragment
@@ -728,11 +751,13 @@ fn fs_gbuffer_tex(in: FIn) -> GOut {
     let emis_map = sample_map_or_white(ex.z, in.uv, dx, dy);
     let nm = apply_normal_map(n, in.tangent, in.tangent_w, in.mat_ix, in.uv, dx, dy, clamp(m.roughness, 0.0, 1.0) * mr.g);
     n = nm.n;
-    let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);
-    let base = m.base_color * in.tint * vec4<f32>(tex, 1.0);
+    let base_sample = sample_base_color_rgba(in.mat_ix, in.uv, dx, dy);
+    let base = m.base_color * in.tint * vec4<f32>(base_sample.rgb, 1.0);
     let emis = m.emissive * vec4<f32>(emis_map.rgb, 1.0) * in.tint * select(1.0, frame.params.w, frame.params.w > 0.0);
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
+    let alpha = m.base_color.a * in.tint.a * base_sample.a;
+    if (alpha_cutout(m.flags, alpha)) { discard; }
     var out: GOut;
     // The real glTF MR map above supplies nm.rough and metal. MODEL_WET opts
     // this uploaded model into the same detail/wet pass as merged geometry;
@@ -756,6 +781,18 @@ fn fs_gbuffer_tex(in: FIn) -> GOut {
 /// R2 compute module (equivalence debug): reapplies the SAME skinning as the
 /// vertex shader (same function text) and writes world positions/normals
 /// skinned into storage buffers reread by sang_gpu_debug_skinned.
+const WGSL_R2_SHADOW_ALPHA_FS: str = r"
+@fragment
+fn fs_shadow_alpha(in: FIn) {
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let mat_count = max(arrayLength(&materials), 1u);
+    let m = materials[min(in.mat_ix, mat_count - 1u)];
+    let alpha = m.base_color.a * in.tint.a * sample_base_alpha(in.mat_ix, in.uv, dx, dy);
+    if (alpha_cutout(m.flags, alpha)) { discard; }
+}
+"
+
 const WGSL_SKIN_COMPUTE: str = r"
 struct CsParams {
     instance_ix: u32,
@@ -867,6 +904,8 @@ fn fs_gbuffer_cutout_skin(in: FIn) -> GOut {
     let emis = m.emissive * in.tint * select(1.0, frame.params.w, frame.params.w > 0.0);
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
+    let alpha = m.base_color.a * in.tint.a;
+    if (alpha_cutout(m.flags, alpha)) { discard; }
     var out: GOut;
     out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), (m.flags & 8u) != 0u, false);
     out.g1 = vec4<f32>(fxr.base * edge, clamp(m.metallic, 0.0, 1.0));
