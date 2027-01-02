@@ -166,6 +166,7 @@ module documents in this directory.
 - clamp_circle_to_aabb (fn)
 - collision_world_new (fn)
 - collision_world_new_bounds (fn)
+- collision_world_hash (fn)
 - add_circle (fn)
 - add_box (fn)
 - add_collider (fn)
