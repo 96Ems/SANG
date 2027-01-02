@@ -140,9 +140,8 @@ The V1 split extracts pure core packages under `sang/core/`:
 The demo `EngineState`/`tick`/`apply_input` live in the pure `examples/minimal`
 witness package (no UI, GPU, audio or render dependency), together with the
 fixed-clock and simulation tests. `sang.core.resources` (`sang/core/resources/`,
-`caps: []`) holds the resource registry, async loader and hot reload; its
-render/GPU coupling is documented as a gap, and its 15 resource/reload tests
-live in `sang.host_tests`. V1.I removed the transitional `sang` monolith:
+`caps: []`) holds the resource registry, async loader, hot reload and the pure residency core (`residency.blood`, roadmap point 14: zone priorities, RAM/VRAM budgets, preload, hysteresis with a settled-player rule and temporary warm refusals), wired via `resource_request_zone` and `resource_poll_resident` (automatic quality policy via `quality_max` and `quality_margin`, off by default); its
+render/GPU coupling is documented as a gap; the residency tests live in the package and the wiring tests in `sang.host_tests`. V1.I removed the transitional `sang` monolith:
 every package is explicit, no package is named `sang`, all SANG C FFI
 sources live under `sang/platform/*`, and `sang.scene.render` only exports the
 Blood `@export("sang_gpu_frame")` hook. Run tests per package, for example
@@ -178,7 +177,7 @@ The GPU host contracts and the native GPU/window layer live in dedicated package
 - `sang.platform.gpu` (`sang/platform/gpu/`, `caps: []`, deps `sang.core.platform_api`, `sang.core.render_api` + `math`): FFI block `sang_gpu_*` with `sang/platform/gpu/gpu_rhi.c` (wgpu-native execution layer), extern `GpuHostC` and layer `GpuHostLive`.
 - `sang.platform.window` (`sang/platform/window/`, `caps: []`, dep `ui` with `allow_ffi`): FFI block `sang_window_*` with `sang/platform/window/gpu_window.h`, `sang/platform/window/gpu_window_linux.c`, `sang/platform/window/gpu_window_win.c`, the uncompiled `sang/platform/window/gpu_window_none.c` stub and `WINDOW_PREPASS_ABI`.
 - `sang.platform.input` (`sang/platform/input/`, `caps: []`, deps `sang.core.input` + `ui`): FFI block `sang_gamepad_*` with `sang/platform/input/gamepad_host.c`, `sang/platform/input/gamepad_linux.c`, `sang/platform/input/gamepad_win.c`, the uncompiled `sang/platform/input/gamepad_none.c` stub and `sang/platform/input/gamepad.h`; extern service `GamepadHost`, `gamepads_poll`/`gamepads_rumble` and the host keyboard event adapters (`sang/platform/input/input_host.blood`; 1 test).
-- `sang.render` (`sang/render/`, `caps: []`, test_caps `.Fs`, deps `sang.core.base`, `sang.core.input`, `sang.core.render_api`, `sang.assets.gltf`, `sang.assets.textures`, `math` and `ui`): pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, `ModelTransform`, WGSL shaders, the synchronous model loader (`resource_load_one`/`resource_load_sync`, `ResourceRequest`/`ResourceResult`/`PendingTexture`/`SyncLoad`, `RES_*`, `res_assign_slots`), the CPU triangle batcher (`ProcBatch`, `proc_batch_*`), the GPU GLB texture upload adapter (`glb_upload_material_textures` in `sang/render/glb_gpu.blood`), triangle/raster GLB helpers (`sang/render/glb_render.blood`), the reference cube mesh (`sang/render/mesh.blood`) and mouse host adapters/picking (`sang/render/mouse_host.blood`); no FFI and no dependency on `sang.platform.gpu` (51 tests).
+- `sang.render` (`sang/render/`, `caps: []`, test_caps `.Fs`, deps `sang.core.base`, `sang.core.input`, `sang.core.render_api`, `sang.assets.gltf`, `sang.assets.textures`, `math` and `ui`): pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, `ModelTransform`, WGSL shaders, the synchronous model loader (`resource_load_one`/`resource_load_sync`, `ResourceRequest`/`ResourceResult`/`PendingTexture`/`SyncLoad`, `RES_*`, `res_assign_slots`, quality variants via `base_level`), the CPU triangle batcher (`ProcBatch`, `proc_batch_*`), the GPU GLB texture upload adapter (`glb_upload_material_textures` in `sang/render/glb_gpu.blood`), triangle/raster GLB helpers (`sang/render/glb_render.blood`), the reference cube mesh (`sang/render/mesh.blood`) and mouse host adapters/picking (`sang/render/mouse_host.blood`); no FFI and no dependency on `sang.platform.gpu` (51 tests).
 
 Provide `sang.platform.gpu.GpuHostLive` in tests and games, like `ui.WindowHost`. The `@export("sang_gpu_frame")` hook lives in `sang/scene/render/gpu_hook.blood` (package `sang.scene.render`, `GPU_HOOK_ABI`) and wraps its renderer call in that provide block; `sang/scene/render/gpu_bridge.blood` keeps the historical `gpu_attach/gpu_detach/gpu_attached` wrappers with `WINDOW_PREPASS_ABI` and `GPU_HOOK_ABI` references. The platform host packages do not depend on each other; host GPU/glTF/texture tests live in `sang.host_tests` (providing `GpuHostLive`).
 
@@ -585,7 +584,9 @@ are real memory costs.
   edit, render and export a scene, record a cinematic range (`sang cine
   record`), or create a project. Every answer exists as JSON. The checks find
   floating objects, halos without a lamp and more, and give the cause and the
-  fix.
+  fix. It also writes and verifies the model directory manifest and runs the
+  incremental import cache (`sang assets manifest [--check]`, `sang assets
+  import`; see [docs/CLI.md](docs/CLI.md)).
 - **MCP scene server** (`mcp/`, package `sang_mcp`,
   [docs/api/mcp.md](docs/api/mcp.md)): separate native stdio JSON-RPC server
   for agent composition of the same textual scenes. Modern 2026-07-28 and

@@ -16,6 +16,10 @@ pub const RES_ACTIVE: u64 = 3u64
 pub const RES_ERROR: u64 = 4u64
 pub const RES_RELEASED: u64 = 5u64
 
+/// Declared by resource_request_zone, waiting for the residency plan to
+/// send the request (managed entries only).
+pub const RES_PENDING: u64 = 6u64
+
 pub const RES_ERR_NONE: u64 = 0u64
 pub const RES_ERR_IO: u64 = 1u64
 pub const RES_ERR_GLB: u64 = 2u64
@@ -29,6 +33,13 @@ pub struct ResourceRequest {
     pub id: u64
     pub kind: u64
     pub path: str
+    /// Emission generation stamped by the registry on each request; the
+    /// worker echoes it in the result and the accept path drops stale ones.
+    pub generation: u64
+    /// Quality variant: skip the first base_level mip levels of every texture
+    /// of the model (0 = full quality, the default). Bounded by each texture
+    /// chain, so a 1x1 texture keeps level 0.
+    pub base_level: u64 = 0
 }
 
 /// One decoded embedded texture, ready to send. ${slot} is the model texture
@@ -47,6 +58,12 @@ pub struct PendingTexture {
     /// Role of the texture (GPU_TEX_KIND_COLOR / NORMAL / DATA): selects the
     /// mip chain and the format (sRGB color, renormalized normal, linear data).
     pub kind: u64 = 0
+    /// Source dimensions of the full chain, kept before the quality
+    /// truncation: the residency quality policy projects the exact chain
+    /// size of every level from them (review B4). 0 when unknown.
+    pub src_width: u64 = 0
+    pub src_height: u64 = 0
+    pub src_levels: u64 = 0
     /// Original chain when GPU_TEX_ALPHA_ORIGINAL, otherwise the exact 24-bit
     /// MASK cutoff used to register an independent coverage-preserving copy.
     pub alpha_cutoff_bits: u32 = GPU_TEX_ALPHA_ORIGINAL
@@ -54,6 +71,8 @@ pub struct PendingTexture {
 
 pub struct ResourceResult {
     pub id: u64
+    /// Generation of the request emission this result answers (0 when unset).
+    pub generation: u64
     pub model: Option<GpuModelData>
     pub palette: Vec<math.Mat4>
     pub textures: Vec<PendingTexture>
@@ -63,9 +82,9 @@ pub struct ResourceResult {
     pub message: str
 }
 
-fn res_err(id: u64, err: u64, message: str) -> ResourceResult {
+fn res_err(id: u64, generation: u64, err: u64, message: str) -> ResourceResult {
     ResourceResult {
-        id: id, model: .None, palette: [], textures: [],
+        id: id, generation: generation, model: .None, palette: [], textures: [],
         bounds_rest: sang.core.render_api.GpuBounds {}, bounds_joints: [], err: err, message: message.clone(),
     }
 }
@@ -123,6 +142,9 @@ priv fn res_alpha_variants(move data: GpuModelData, move textures: Vec<PendingTe
             chain: textures[source].chain.clone(),
             sampler: textures[source].sampler,
             kind: textures[source].kind,
+            src_width: textures[source].src_width,
+            src_height: textures[source].src_height,
+            src_levels: textures[source].src_levels,
             alpha_cutoff_bits: variant.cutoff_bits,
         }
         textures.push(pending)
@@ -150,10 +172,20 @@ struct RoleFail {
     message: str
 }
 
+/// The packed chain without its first skip bytes: a quality variant whose
+/// level 0 is the mip level the skip lands on. The bytes are copied, never
+/// re-encoded, so the tail is bit-identical to the full chain tail.
+priv fn res_chain_tail(move full: Vec<u8>, skip: u64) -> Vec<u8> {
+    let tail: Vec<u8> = Vec.with_capacity<u8>(full.len() - skip)
+    tail.push_bytes(full[skip..full.len()])
+    tail
+}
+
 /// Decodes the image of glTF texture `texture` for role `kind` into the
 /// chain the renderer uploads for that role (sRGB color, renormalized normal,
-/// or linear data). Pure: runs on the worker.
-fn res_role_texture(file: sang.assets.gltf.GlbFile, texture: u64, image: u64, mime: str, sampler: sang.assets.gltf.GlbSamplerInfo, kind: u64) -> Result<PendingTexture, RoleFail> {
+/// or linear data), at quality base_level: the first base_level mip levels
+/// are skipped, bounded by the chain length. Pure: runs on the worker.
+fn res_role_texture(file: sang.assets.gltf.GlbFile, texture: u64, image: u64, mime: str, sampler: sang.assets.gltf.GlbSamplerInfo, kind: u64, base_level: u64) -> Result<PendingTexture, RoleFail> {
     let img = try { sang.assets.gltf.glb_image_bytes(file, image)? } catch {
         err => return Result.Err { error: RoleFail { code: RES_ERR_GLB, message: "image: ${sang.assets.gltf.glb_error_message(err)}" } }
     }
@@ -174,9 +206,32 @@ fn res_role_texture(file: sang.assets.gltf.GlbFile, texture: u64, image: u64, mi
             if levels == 0u64 || chain.len() != tex_level_offset(w, h, levels) {
                 return Result.Err { error: RoleFail { code: RES_ERR_DECODE, message: "chain layout" } }
             }
+            // Quality variant: skip the first n mip levels, bounded so the
+            // last level (always 1x1) remains. The staged texture then starts
+            // at level n: its layout checks hold for the sub-chain, so
+            // gpu_texture_register_staged accepts it unchanged.
+            let n = if base_level < levels { base_level } else { levels - 1u64 }
+            let w2 = w
+            let h2 = h
+            let s = 0u64
+            while s < n {
+                let next = sang.assets.textures.gpu_tex_mip_next_dims(w2, h2)
+                w2 = next.0
+                h2 = next.1
+                s += 1u64
+            }
+            let levels2 = levels - n
+            let chain2 = chain
+            if n > 0u64 {
+                chain2 = res_chain_tail(move chain2, tex_level_offset(w, h, n))
+            }
+            if chain2.len() != tex_level_offset(w2, h2, levels2) {
+                return Result.Err { error: RoleFail { code: RES_ERR_DECODE, message: "chain layout base level" } }
+            }
             Result.Ok { value: PendingTexture {
-                gltf_texture: texture, slot: 0u64, width: w, height: h,
-                format: fmt, levels: levels, chain: chain, sampler: sampler, kind: kind,
+                gltf_texture: texture, slot: 0u64, width: w2, height: h2,
+                format: fmt, levels: levels2, chain: chain2, sampler: sampler, kind: kind,
+                src_width: w, src_height: h, src_levels: levels,
             } }
         },
         .Err(code) => Result.Err { error: RoleFail { code: RES_ERR_DECODE, message: "decode: ${code}" } },
@@ -188,19 +243,19 @@ fn res_role_texture(file: sang.assets.gltf.GlbFile, texture: u64, image: u64, mi
 /// texture is refused (one GPU id has one format and one chain). The two linear
 /// data roles (metallicRoughness, occlusion) share one chain and are compatible.
 /// Returns the error result, or .None when the texture is staged.
-fn res_claim(request_id: u64, file: sang.assets.gltf.GlbFile, mut roles: Vec<u64>, mut textures: Vec<PendingTexture>, texture: u64, image: u64, mime: str, sampler: sang.assets.gltf.GlbSamplerInfo, kind: u64) -> Option<ResourceResult> {
+fn res_claim(request_id: u64, generation: u64, file: sang.assets.gltf.GlbFile, mut roles: Vec<u64>, mut textures: Vec<PendingTexture>, texture: u64, image: u64, mime: str, sampler: sang.assets.gltf.GlbSamplerInfo, kind: u64, base_level: u64) -> Option<ResourceResult> {
     let want = kind + 1u64
     if roles[texture] != 0u64 && roles[texture] != want {
-        return .Some(res_err(request_id, RES_ERR_GLB, "texture ${texture}: conflicting texture roles (color, normal or linear data)"))
+        return .Some(res_err(request_id, generation, RES_ERR_GLB, "texture ${texture}: conflicting texture roles (color, normal or linear data)"))
     }
     if roles[texture] != 0u64 { return .None }
     roles[texture] = want
-    match res_role_texture(file, texture, image, mime, sampler, kind) {
+    match res_role_texture(file, texture, image, mime, sampler, kind, base_level) {
         .Ok(staged) => {
             textures.push(staged)
             .None
         },
-        .Err(e) => .Some(res_err(request_id, e.code, e.message)),
+        .Err(e) => .Some(res_err(request_id, generation, e.code, e.message)),
     }
 }
 
@@ -210,16 +265,16 @@ fn res_claim(request_id: u64, file: sang.assets.gltf.GlbFile, mut roles: Vec<u64
 /// errors are data in the result.
 pub fn resource_load_one(request: ResourceRequest) -> ResourceResult needs { std.sys.Fs } {
     let bytes = try { std.sys.Fs.read(request.path)? } catch {
-        err => return res_err(request.id, RES_ERR_IO, "read: ${std.text.show(err)}")
+        err => return res_err(request.id, request.generation, RES_ERR_IO, "read: ${std.text.show(err)}")
     }
     let file = try { sang.assets.gltf.glb_parse(move bytes)? } catch {
-        err => return res_err(request.id, RES_ERR_GLB, "parse: ${sang.assets.gltf.glb_error_message(err)}")
+        err => return res_err(request.id, request.generation, RES_ERR_GLB, "parse: ${sang.assets.gltf.glb_error_message(err)}")
     }
     let info = try { sang.assets.gltf.glb_info(file)? } catch {
-        err => return res_err(request.id, RES_ERR_GLB, "info: ${sang.assets.gltf.glb_error_message(err)}")
+        err => return res_err(request.id, request.generation, RES_ERR_GLB, "info: ${sang.assets.gltf.glb_error_message(err)}")
     }
     let texs = try { sang.assets.gltf.glb_textures(file)? } catch {
-        err => return res_err(request.id, RES_ERR_GLB, "textures: ${sang.assets.gltf.glb_error_message(err)}")
+        err => return res_err(request.id, request.generation, RES_ERR_GLB, "textures: ${sang.assets.gltf.glb_error_message(err)}")
     }
     let textures: Vec<PendingTexture> = Vec.with_capacity<PendingTexture>(texs.len())
     let roles: Vec<u64> = Vec.with_capacity<u64>(texs.len())
@@ -227,51 +282,51 @@ pub fn resource_load_one(request: ResourceRequest) -> ResourceResult needs { std
     let m = 0u64
     while m < info.material_count {
         let base = try { sang.assets.gltf.glb_resolve_base_color(file, m)? } catch {
-            err => return res_err(request.id, RES_ERR_GLB, "resolve: ${sang.assets.gltf.glb_error_message(err)}")
+            err => return res_err(request.id, request.generation, RES_ERR_GLB, "resolve: ${sang.assets.gltf.glb_error_message(err)}")
         }
         match base {
             .None => {},
-            .Some(r) => match res_claim(request.id, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_COLOR) {
+            .Some(r) => match res_claim(request.id, request.generation, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_COLOR, request.base_level) {
                 .Some(err) => return err,
                 .None => {},
             },
         }
         let normal = try { sang.assets.gltf.glb_resolve_normal(file, m)? } catch {
-            err => return res_err(request.id, RES_ERR_GLB, "resolve normal: ${sang.assets.gltf.glb_error_message(err)}")
+            err => return res_err(request.id, request.generation, RES_ERR_GLB, "resolve normal: ${sang.assets.gltf.glb_error_message(err)}")
         }
         match normal {
             .None => {},
-            .Some(r) => match res_claim(request.id, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_NORMAL) {
+            .Some(r) => match res_claim(request.id, request.generation, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_NORMAL, request.base_level) {
                 .Some(err) => return err,
                 .None => {},
             },
         }
         let mr = try { sang.assets.gltf.glb_resolve_metallic_roughness(file, m)? } catch {
-            err => return res_err(request.id, RES_ERR_GLB, "resolve metallicRoughness: ${sang.assets.gltf.glb_error_message(err)}")
+            err => return res_err(request.id, request.generation, RES_ERR_GLB, "resolve metallicRoughness: ${sang.assets.gltf.glb_error_message(err)}")
         }
         match mr {
             .None => {},
-            .Some(r) => match res_claim(request.id, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_DATA) {
+            .Some(r) => match res_claim(request.id, request.generation, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_DATA, request.base_level) {
                 .Some(err) => return err,
                 .None => {},
             },
         }
         let occ = try { sang.assets.gltf.glb_resolve_occlusion(file, m)? } catch {
-            err => return res_err(request.id, RES_ERR_GLB, "resolve occlusion: ${sang.assets.gltf.glb_error_message(err)}")
+            err => return res_err(request.id, request.generation, RES_ERR_GLB, "resolve occlusion: ${sang.assets.gltf.glb_error_message(err)}")
         }
         match occ {
             .None => {},
-            .Some(r) => match res_claim(request.id, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_DATA) {
+            .Some(r) => match res_claim(request.id, request.generation, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_DATA, request.base_level) {
                 .Some(err) => return err,
                 .None => {},
             },
         }
         let emis = try { sang.assets.gltf.glb_resolve_emissive(file, m)? } catch {
-            err => return res_err(request.id, RES_ERR_GLB, "resolve emissive: ${sang.assets.gltf.glb_error_message(err)}")
+            err => return res_err(request.id, request.generation, RES_ERR_GLB, "resolve emissive: ${sang.assets.gltf.glb_error_message(err)}")
         }
         match emis {
             .None => {},
-            .Some(r) => match res_claim(request.id, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_COLOR) {
+            .Some(r) => match res_claim(request.id, request.generation, file, mut roles, mut textures, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_COLOR, request.base_level) {
                 .Some(err) => return err,
                 .None => {},
             },
@@ -282,17 +337,17 @@ pub fn resource_load_one(request: ResourceRequest) -> ResourceResult needs { std
     // normal maps, tangents) feeds the same staged GPU model as rigged ones.
     if info.skin_count == 0u64 && info.animation_count == 0u64 {
         let scene = try { sang.assets.gltf.glb_load_scene_textured(file)? } catch {
-            err => return res_err(request.id, RES_ERR_GLB, "static scene: ${sang.assets.gltf.glb_error_message(err)}")
+            err => return res_err(request.id, request.generation, RES_ERR_GLB, "static scene: ${sang.assets.gltf.glb_error_message(err)}")
         }
         let built = try { gpu_model_build_static(scene)? } catch {
-            err => return res_err(request.id, RES_ERR_GLB, "build static: ${sang.assets.gltf.glb_error_message(err)}")
+            err => return res_err(request.id, request.generation, RES_ERR_GLB, "build static: ${sang.assets.gltf.glb_error_message(err)}")
         }
         let b = gpu_model_compute_bounds(built.vertices.view_of(), 0u64)
         let (built_alpha, textures_alpha) = try { res_alpha_variants(move built, move textures)? } catch {
-            err => return res_err(request.id, RES_ERR_GLB, "alpha variants: ${sang.assets.gltf.glb_error_message(err)}")
+            err => return res_err(request.id, request.generation, RES_ERR_GLB, "alpha variants: ${sang.assets.gltf.glb_error_message(err)}")
         }
         let model = try { res_assign_slots(move built_alpha)? } catch {
-            err => return res_err(request.id, RES_ERR_GLB, "slots: ${sang.assets.gltf.glb_error_message(err)}")
+            err => return res_err(request.id, request.generation, RES_ERR_GLB, "slots: ${sang.assets.gltf.glb_error_message(err)}")
         }
         let i = 0u64
         while i < textures_alpha.len() {
@@ -307,25 +362,25 @@ pub fn resource_load_one(request: ResourceRequest) -> ResourceResult needs { std
             i += 1u64
         }
         return ResourceResult {
-            id: request.id, model: .Some(model), palette: [], textures: textures_alpha,
+            id: request.id, generation: request.generation, model: .Some(model), palette: [], textures: textures_alpha,
             bounds_rest: b.0, bounds_joints: [], err: RES_ERR_NONE, message: "",
         }
     }
     let rigged = try { sang.assets.gltf.glb_load_rigged_scene_textured(file)? } catch {
-        err => return res_err(request.id, RES_ERR_GLB, "rigged scene: ${sang.assets.gltf.glb_error_message(err)}")
+        err => return res_err(request.id, request.generation, RES_ERR_GLB, "rigged scene: ${sang.assets.gltf.glb_error_message(err)}")
     }
     let built = try { gpu_model_build_textured(rigged)? } catch {
-        err => return res_err(request.id, RES_ERR_GLB, "build rigged: ${sang.assets.gltf.glb_error_message(err)}")
+        err => return res_err(request.id, request.generation, RES_ERR_GLB, "build rigged: ${sang.assets.gltf.glb_error_message(err)}")
     }
     let b = gpu_model_compute_bounds(built.vertices.view_of(), built.joint_count)
     let bp = try { sang.assets.gltf.glb_rigged_scene_bind_pose(rigged)? } catch {
-        err => return res_err(request.id, RES_ERR_GLB, "bind pose: ${sang.assets.gltf.glb_error_message(err)}")
+        err => return res_err(request.id, request.generation, RES_ERR_GLB, "bind pose: ${sang.assets.gltf.glb_error_message(err)}")
     }
     let (built_alpha, textures_alpha) = try { res_alpha_variants(move built, move textures)? } catch {
-        err => return res_err(request.id, RES_ERR_GLB, "alpha variants: ${sang.assets.gltf.glb_error_message(err)}")
+        err => return res_err(request.id, request.generation, RES_ERR_GLB, "alpha variants: ${sang.assets.gltf.glb_error_message(err)}")
     }
     let model = try { res_assign_slots(move built_alpha)? } catch {
-        err => return res_err(request.id, RES_ERR_GLB, "slots: ${sang.assets.gltf.glb_error_message(err)}")
+        err => return res_err(request.id, request.generation, RES_ERR_GLB, "slots: ${sang.assets.gltf.glb_error_message(err)}")
     }
     let palette: Vec<math.Mat4> = bp.joint_palette
     let bounds_rest = b.0
@@ -343,7 +398,7 @@ pub fn resource_load_one(request: ResourceRequest) -> ResourceResult needs { std
         i += 1u64
     }
     ResourceResult {
-        id: request.id, model: .Some(model), palette: palette, textures: textures_alpha,
+        id: request.id, generation: request.generation, model: .Some(model), palette: palette, textures: textures_alpha,
         bounds_rest: bounds_rest, bounds_joints: bounds_joints, err: RES_ERR_NONE, message: "",
     }
 }
@@ -367,8 +422,10 @@ fn resource_sync_fail(err: u64, message: str, registered: [u64]) -> SyncLoad nee
 /// Synchronous mode: the whole pipeline on the calling thread, registered
 /// immediately through the one-shot upload APIs. Same final GPU state as the
 /// async path (same slot order, same bytes) — for tests and captures.
-pub fn resource_load_sync(path: str, id: u64) -> SyncLoad needs { std.sys.Fs, sang.core.render_api.GpuHost } {
-    let request = ResourceRequest { id: id, kind: RES_REQ_MODEL, path: path.clone() }
+/// base_level skips the first mip levels of every texture (0 = full quality,
+/// bit-identical to the default).
+pub fn resource_load_sync(path: str, id: u64, base_level: u64) -> SyncLoad needs { std.sys.Fs, sang.core.render_api.GpuHost } {
+    let request = ResourceRequest { id: id, kind: RES_REQ_MODEL, path: path.clone(), generation: 0u64, base_level: base_level }
     let result = resource_load_one(request)
     if result.err != RES_ERR_NONE {
         return SyncLoad { err: result.err, message: result.message, model_id: 0u64, tex_ids: [], palette: [] }

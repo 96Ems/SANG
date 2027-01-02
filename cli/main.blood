@@ -39,6 +39,13 @@ const HELP_JSON: str = r#"{
       "json_fields": ["sang_root", "files_checked"]
     },
     {
+      "name": "assets",
+      "usage": "sang assets manifest [root] [--out <file>] [--check] [--json] | sang assets import [root] [--cache <dir>] [--json]",
+      "summary": "Write or verify the deterministic model manifest (fingerprint, textures, source, license) and run the incremental import cache keyed by content fingerprint.",
+      "flags": ["--json", "--out", "--check", "--cache"],
+      "json_fields": ["root", "target", "problems", "imported", "unchanged", "redone", "errors"]
+    },
+    {
       "name": "new",
       "usage": "sang new <dir> [--sang-root <path>] [--scene <export-dir|scene-file>] [--json]",
       "summary": "Create a minimal standalone project that builds and runs and loads its scene file.",
@@ -129,11 +136,30 @@ const HELP_JSON: str = r#"{
   ]
 }"#;
 
+const HELP_ASSETS: str = r#"sang assets — model directory manifest and import cache
+
+  sang assets manifest [root] [--out <file>] [--check] [--json]
+      Write <root>/manifest.tsv (default root: assets/models): one deterministic
+      row per .glb — file, bytes, BLAKE3 content fingerprint, embedded textures,
+      source and SPDX license from <root>/sources.tsv. No date is ever read.
+      --check verifies the manifest instead of writing it and signals missing,
+      modified, unlisted, unlicensed, unsourced, unreadable or corrupt entries
+      (exit 4). --out <file> changes the manifest path.
+  sang assets import [root] [--cache <dir>] [--json]
+      Parse each .glb and cache the inspection under <root>/cache (default):
+      the key is the content fingerprint plus the importer settings version,
+      never a date. Valid entries are skipped, corrupted ones are detected and
+      redone; writes are atomic (temporary file + rename).
+  sources.tsv rows are file<TAB>source<TAB>license; # comments and empty lines
+  are ignored. A model without a row is signaled unlicensed and unsourced.
+"#;
 const HELP_HUMAN: str = r#"sang — SANG scene toolchain
 
 Usage:
   sang help [command] [--json]
   sang doctor [sang-root] [--json]
+  sang assets manifest [root] [--out <file>] [--check]
+  sang assets import [root] [--cache <dir>]
   sang new <dir> [--sang-root <path>] [--scene <export-dir|scene-file>]
   sang scene list <scene> [--kind <kind>]
   sang scene check <scene> [--fix] [--dry-run]
@@ -580,6 +606,72 @@ fn parse_preview_args(tokens: Vec<str>, json: bool) -> PreviewReq needs { std.sy
     r
 }
 
+fn dispatch_assets(tokens: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if tokens.len() == 0u64 {
+        return cmd_usage_error("assets", json, "missing assets command", "use manifest or import; see 'sang help assets'")
+    }
+    let sub = tokens[0u64].clone()
+    let rest: Vec<str> = []
+    for i in 1u64..tokens.len() { rest.push(tokens[i].clone()) }
+    if sub == "manifest" {
+        let root = "assets/models"
+        let root_set = false
+        let out = ""
+        let mode = AssetsManifestMode.Write
+        let i = 0u64
+        while i < rest.len() {
+            let a = rest[i].clone()
+            if a == "--out" {
+                let v = flag_value(rest.view_of(), i, "--out", json, "assets.manifest")
+                match move v {
+                    .Ok(x) => { out = x; i += 2u64 },
+                    .Err(c) => return c,
+                }
+            } else if a == "--check" {
+                mode = AssetsManifestMode.Check
+                i += 1u64
+            } else if a.starts_with("--") {
+                return cmd_usage_error("assets.manifest", json, "unknown flag '${a}'", "see 'sang help assets'")
+            } else if root_set {
+                return cmd_usage_error("assets.manifest", json, "too many arguments", "usage: sang assets manifest [root] [--out <file>] [--check]")
+            } else {
+                root = a
+                root_set = true
+                i += 1u64
+            }
+        }
+        let out_path = if out.is_empty() { cli_path_join(root, "manifest.tsv") } else { out }
+        return cmd_assets_manifest(root, out_path, mode, json)
+    }
+    if sub == "import" {
+        let root = "assets/models"
+        let root_set = false
+        let cache = ""
+        let i = 0u64
+        while i < rest.len() {
+            let a = rest[i].clone()
+            if a == "--cache" {
+                let v = flag_value(rest.view_of(), i, "--cache", json, "assets.import")
+                match move v {
+                    .Ok(x) => { cache = x; i += 2u64 },
+                    .Err(c) => return c,
+                }
+            } else if a.starts_with("--") {
+                return cmd_usage_error("assets.import", json, "unknown flag '${a}'", "see 'sang help assets'")
+            } else if root_set {
+                return cmd_usage_error("assets.import", json, "too many arguments", "usage: sang assets import [root] [--cache <dir>]")
+            } else {
+                root = a
+                root_set = true
+                i += 1u64
+            }
+        }
+        let cache_dir = if cache.is_empty() { cli_path_join(root, "cache") } else { cache }
+        return cmd_assets_import(root, cache_dir, json)
+    }
+    cmd_usage_error("assets", json, "unknown assets command '${sub}'", "use manifest or import; see 'sang help assets'")
+}
+
 fn dispatch_new(tokens: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let dir = ""
     let sang_root = ""
@@ -619,6 +711,7 @@ pub fn main() -> u8 {
             if g.json { cli_out(HELP_JSON); cli_out("\n"); return 0u8 }
             if g.tokens.len() >= 1u64 && g.tokens[0u64] == "scene" { cli_out(HELP_SCENE); return 0u8 }
             if g.tokens.len() >= 1u64 && g.tokens[0u64] == "cine" { cli_out(HELP_CINE); return 0u8 }
+            if g.tokens.len() >= 1u64 && g.tokens[0u64] == "assets" { cli_out(HELP_ASSETS); return 0u8 }
             if g.tokens.len() >= 1u64 && g.tokens[0u64] == "new" {
                 cli_out("sang new <dir> [--sang-root <path>] [--scene <export-dir|scene-file>] [--json]\n  Create a minimal project that builds and runs and loads its scene file.\n")
                 return 0u8
@@ -635,6 +728,7 @@ pub fn main() -> u8 {
             if g.json { cli_out(HELP_JSON); cli_out("\n"); return 0u8 }
             if g.tokens.len() >= 2u64 && g.tokens[1u64] == "scene" { cli_out(HELP_SCENE); return 0u8 }
             if g.tokens.len() >= 2u64 && g.tokens[1u64] == "cine" { cli_out(HELP_CINE); return 0u8 }
+            if g.tokens.len() >= 2u64 && g.tokens[1u64] == "assets" { cli_out(HELP_ASSETS); return 0u8 }
             cli_out(HELP_HUMAN)
             return 0u8
         }
@@ -649,6 +743,11 @@ pub fn main() -> u8 {
             let rest: Vec<str> = []
             for i in 1u64..g.tokens.len() { rest.push(g.tokens[i].clone()) }
             return dispatch_new(rest, g.json)
+        }
+        if cmd == "assets" {
+            let rest: Vec<str> = []
+            for i in 1u64..g.tokens.len() { rest.push(g.tokens[i].clone()) }
+            return dispatch_assets(rest, g.json)
         }
         if cmd == "scene" {
             let rest: Vec<str> = []
