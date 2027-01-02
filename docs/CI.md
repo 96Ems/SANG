@@ -10,7 +10,21 @@ Workflow: [.github/workflows/contracts.yml](../.github/workflows/contracts.yml).
 | ui-tests | Linux, Windows | scripts/ci_tests.py run ui: only vendor/ui files that need no real window, GPU or platform shell. Every exclusion prints its source reason. Two recorded upstream fingerprint failures are executed and reported, never counted as passed; any other failure or a stale entry fails the job. |
 | software-render | Linux (lavapipe), Windows (WARP) | A Street headless preflight requires an adapter, then scripts/ci_tests.py run software runs editor, sang.host_tests and Street tests. Street is rendered twice at 1280x720 and scripts/software_render_check.py checks size, content and repeatability. |
 
-Not in this workflow: GPU captures on published hardware, bench-tagged timing thresholds, the Windows symlink tests and their fixture (windows.yml, manual or on the windows branch), and packaging. The windows.yml viewer build is not a pull-request job.
+Not in this workflow: GPU captures on published hardware, bench-tagged timing thresholds, and the Windows symlink tests and their fixture (windows.yml, manual or on the windows branch). The windows.yml viewer build is not a pull-request job.
+
+## Packaging
+
+`scripts/package-game <game>` builds a standalone game archive (see
+[packaging](packaging.md)): release build, licenses for every shipped
+component, a stamped `engine-version.txt`, a SHA-256 manifest,
+reproducible bytes, controls for local paths, the native-library
+whitelist and archive safety, manifest verification after extraction,
+and an out-of-repository smoke test. The coverage job runs
+`python3 scripts/package_game_tests.py` (fast unit controls, no build).
+The windows.yml workflow carries a prepared `package-games` job (build,
+package, verify, extract, launch/save/resume smoke) that the
+orchestrator runs on the Windows runner; it is not part of the
+pull-request workflow.
 
 ## Package coverage and execution proof
 
